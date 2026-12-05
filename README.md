@@ -137,7 +137,7 @@ More diagrams:
 
 ## 📊 Benchmark Snapshot
 
-On all 500 LongMemEval-S questions, Haiku with MNO answered **449 and 447 correctly** on two readings. The published HARNESS result is **399**, and raw Haiku scored **355**. The two MNO readings share one source selection. The measured setup uses an optional local encoder and a Haiku source selector. The everyday local runtime sends data to a provider only if the caller supplies a provider-backed callback.
+On all 500 LongMemEval-S questions, Haiku with MNO answered **449 and 447 correctly** on two readings. The published HARNESS result is **399**, and raw Haiku scored **355**. The two MNO readings share one source selection. The measured setup uses an optional local encoder and a Haiku source selector. Source selection stays local unless the application explicitly supplies a callback that sends passages to a provider.
 
 | Benchmark | Measure | MNO |
 | --- | --- | --- |

@@ -119,6 +119,8 @@ class ImportOrchestrator:
         counters = ImportCounters()
         refs_index, atom_index, existing_spans = self._seed_indexes(store)
         write_raw_context = self.config.retrieval.raw_context_sidecar.write_enabled
+        batch_spans: dict[tuple[str, str | None, int], list[tuple[int, int, str]]] = {}
+        imported_conversations = 0
 
         try:
             with store.write_batch():
@@ -138,6 +140,7 @@ class ImportOrchestrator:
                         counters.rejected_conversation_ordinals.append(ordinal)
                         continue
                     counters.conversations_seen += 1
+                    turns_before = counters.turns_emitted
                     for maybe_turn, maybe_reason in self.ingestor.iter_turns_from_conversation(conversation):
                         counters.messages_seen += 1
                         if maybe_turn is None:
@@ -146,7 +149,9 @@ class ImportOrchestrator:
                         counters.turns_emitted += 1
 
                         if write_raw_context:
-                            spans = existing_spans.get((maybe_turn.source_id, maybe_turn.message_id))
+                            source_key = (maybe_turn.source_id.strip(), (maybe_turn.message_id or "").strip() or None)
+                            raw_key = (*source_key, maybe_turn.sequence_index or 0)
+                            spans = existing_spans.get(source_key, []) + batch_spans.get(raw_key, [])
                             if spans:
                                 self._check_source_offsets(store, maybe_turn, spans)
                             store.record_raw_turn(maybe_turn)
@@ -174,6 +179,12 @@ class ImportOrchestrator:
 
                             if decision_b.action in {WriteAction.ADD, WriteAction.UPDATE}:
                                 atom = store.add_candidate(candidate, reason=f"import:{decision_b.reason_code}")
+                                if write_raw_context:
+                                    for ref in candidate.source_refs:
+                                        if ref.span_start is not None and ref.span_end is not None:
+                                            batch_spans.setdefault(raw_key, []).append(
+                                                (ref.span_start, ref.span_end, candidate.canonical_text)
+                                            )
                                 counters.persisted_add_or_update += 1
                                 refs_index.setdefault(signature, set()).update(
                                     {source_ref_signature(ref) for ref in candidate.source_refs}
@@ -200,12 +211,15 @@ class ImportOrchestrator:
 
                             self._inc(counters.rejected_reasons, decision_b.reason_code)
 
+                    if counters.turns_emitted > turns_before:
+                        imported_conversations += 1
+
                 # An all-rejected archive is a failed import, so an existing
                 # target is never replaced by a successful-looking empty run.
-                if counters.conversations_rejected_content_safety and not counters.conversations_seen:
+                if counters.conversations_rejected_content_safety and not imported_conversations:
                     raise SecretDetectedError()
 
-            counters.conversations_imported = counters.conversations_seen
+            counters.conversations_imported = imported_conversations
             return ImportReport(
                 input_path=str(input_path),
                 run_id=f"import_{uuid4().hex[:10]}",
@@ -232,7 +246,7 @@ class ImportOrchestrator:
     def _check_source_offsets(
         store: SqliteAtomStore, turn: NormalizedTurn, spans: list[tuple[int, int, str]]
     ) -> None:
-        """Reject newline changes that would move an existing citation."""
+        """Preserve the passage under existing citation coordinates on a raw upsert."""
         original = turn.source_text
         normalized = turn.quote_text if turn.quote_text is not None else turn.text
         previous = store.fetch_literal_turn(
@@ -241,13 +255,6 @@ class ImportOrchestrator:
         )
         stored_text = previous.quote_text if previous is not None else normalized
         if stored_text == original:
-            return
-        # The historical multipart quote normalized each part before joining
-        # them, so it can differ from folding newlines in the whole source.
-        if (
-            stored_text != normalized
-            and _canonicalize_quote_text(stored_text) != _canonicalize_quote_text(original)
-        ):
             return
         legacy_full_turn = _normalize_text(turn.text) if not previous else None
         for start, end, canonical in spans:
@@ -266,8 +273,8 @@ class ImportOrchestrator:
                 if _canonicalize_quote_text(new) == canonical:
                     continue
             raise ValueError(
-                "Reimport cannot preserve existing citation spans across literal and normalized newline offsets. "
-                "Import the original archive into a fresh store to preserve exact source offsets."
+                "Repeated source record would change a cited passage at existing literal or normalized newline offsets. "
+                "Use the original source for this record."
             )
 
     def _seed_indexes(self, store: SqliteAtomStore) -> tuple[
@@ -287,7 +294,7 @@ class ImportOrchestrator:
             atom_index[signature] = atom.atom_id
             for ref in atom.source_refs:
                 if ref.span_start is not None and ref.span_end is not None:
-                    existing_spans.setdefault((ref.source_id, ref.message_id), []).append(
+                    existing_spans.setdefault((ref.source_id.strip(), (ref.message_id or "").strip() or None), []).append(
                         (ref.span_start, ref.span_end, atom.canonical_text)
                     )
         return refs_index, atom_index, existing_spans

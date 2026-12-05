@@ -168,13 +168,16 @@ def test_multiple_packets_validate_archive_once_and_recheck_raw_replacement(monk
     assert retriever.precap.trace["selected"] == []
 
 
-def test_inactive_owner_with_the_selected_coordinate_denies_nomination(tmp_path):
+@pytest.mark.parametrize("offset_hours", [0, -4])
+def test_inactive_owner_with_the_selected_coordinate_denies_nomination(tmp_path, offset_hours):
     with closing(SqliteAtomStore(tmp_path / "owners.sqlite")) as store:
         words = "I left my music stand by the door."
-        previous = add_passage(store, "chat", "m", words)
+        local_date = CLOCK.astimezone(timezone(timedelta(hours=offset_hours)))
+        previous = add_passage(store, "chat", "m", words, date=local_date)
         store.tombstone_atom(previous.atom_id, reason="withdrawn")
+        store.record_raw_turn(NormalizedTurn("chat", "user", words, message_id="m", timestamp=CLOCK, sequence_index=0))
         store.add_candidate(CandidateAtom(
-            "second-owner", AtomType.ATOMIC_FACT, words, previous.source_refs,
+            "second-owner", AtomType.ATOMIC_FACT, words, [SourceRef("chat", "m", CLOCK, 0, len(words))],
         ))
         def select(envelope):
             return {"picks": [passages(envelope)[0]["h"]]}
@@ -183,3 +186,47 @@ def test_inactive_owner_with_the_selected_coordinate_denies_nomination(tmp_path)
         retriever.retrieve(QUESTION, now=CLOCK)
         assert retriever.precap.trace["status"] == "first_fallback"
         assert not retriever.precap.trace["selected"]
+
+
+def test_protected_reentrant_retrieval_preserves_outer_receipts():
+    store = AtomStore()
+    add_passage(store, "chat", "m", "I left my music stand by the door.")
+
+    def select(envelope):
+        retriever.retrieve(QUESTION, now=CLOCK, protected_route=True)
+        assert retriever.precap.trace["status"] == "protected"
+        return {"picks": [passages(envelope)[0]["h"]]}
+
+    retriever = MemoryRetriever(store, source_reference_companion=select)
+    retriever.retrieve(QUESTION, now=CLOCK)
+    trace = retriever.precap.trace
+    assert trace["status"] == "applied"
+    assert trace["records"] == len(trace["selected"]) == 1
+    assert trace["manifest"]
+    assert [item["status"] for item in trace["packets"]] == ["valid"]
+
+
+@pytest.mark.parametrize("change", ["tombstone", "replace_literal"])
+def test_companion_does_not_receive_a_withdrawn_upcoming_packet(monkeypatch, tmp_path, change):
+    monkeypatch.setattr(source_reference_selector, "LIMIT_BYTES", 4500)
+    with closing(SqliteAtomStore(tmp_path / "dispatch.sqlite")) as store:
+        words = [f"Rehearsal passage {i} " + "X" * 1500 for i in range(3)]
+        atoms = [add_passage(store, str(i), "m", word) for i, word in enumerate(words)]
+        sent = []
+
+        def select(envelope):
+            if not sent:
+                if change == "tombstone":
+                    store.tombstone_atom(atoms[1].atom_id, reason="withdrawn")
+                else:
+                    store.record_raw_turn(NormalizedTurn(
+                        "1", "user", "Replacement statement.", message_id="m", timestamp=CLOCK, sequence_index=0,
+                    ))
+            sent.extend(row["text"] for row in passages(envelope))
+            return {"picks": [passages(envelope)[0]["h"]]}
+
+        retriever = MemoryRetriever(store, source_reference_companion=select)
+        retriever.retrieve(QUESTION, now=CLOCK)
+        assert sent == [words[0]]
+        assert retriever.precap.trace["status"] == "first_fallback"
+        assert retriever.precap.trace["selected"] == []

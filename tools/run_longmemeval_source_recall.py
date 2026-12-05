@@ -17,7 +17,7 @@ if __package__ in (None, ""):
 
 from engine.config import default_config
 from engine.continuity import ContinuityBuilder, ContinuityStore
-from engine.ingest import run_sqlite_import_job
+from engine.ingest import ConversationIngestor, run_sqlite_import_job
 from engine.memory import SqliteAtomStore
 from engine.retrieval import MemoryRetriever
 from engine.retrieval.source_reference_selector import digest, encoded
@@ -105,7 +105,11 @@ def cached_companion(case_dir, companion):
 
 
 def stored_block(store, conversation, number):
-    messages = conversation["messages"]
+    admitted_ids = {turn.message_id for turn, _ in ConversationIngestor().iter_turns_from_conversation(conversation)
+                    if turn is not None}
+    messages = [m for m in conversation["messages"] if m["id"] in admitted_ids]
+    if not messages:
+        raise ValueError("The selected conversation has no admitted messages")
     turns = store.fetch_raw_context_slice(
         conversation["id"], message_id=messages[0]["id"], before=0, after=len(messages),
         max_turns=len(messages), max_chars=sys.maxsize, literal_source=True,

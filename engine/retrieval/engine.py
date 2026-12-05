@@ -309,7 +309,7 @@ def _lexical_similarity(query_tokens: set[str], text_tokens: set[str]) -> float:
 
 
 def _relative_time_hint(query_text: str) -> "_TemporalQueryHint | None":
-    lowered = str(query_text or "").strip().lower()
+    lowered = _QUOTED_PHRASE_RE.sub(" [quote] ", str(query_text or "")).strip().lower()
     if not lowered:
         return None
     match = _RELATIVE_TIME_TARGET_RE.search(lowered)

@@ -21,17 +21,20 @@ def digest(raw):
 
 
 def records(cache, store):
+    return records_for_refs(((item.atom, item.atom.source_refs) for item in cache.prepared), store)
+
+
+def records_for_refs(atoms_and_refs, store):
     exact = getattr(store, "fetch_literal_turn", None)
     fetch = getattr(store, "fetch_raw_context_slice", None)
     if not callable(exact) and not callable(fetch):
         return []
     result = []
     turns = {}
-    for item in cache.prepared:
-        atom = item.atom
+    for atom, refs in atoms_and_refs:
         if atom.status is not AtomStatus.ACTIVE:
             continue
-        for ref in atom.source_refs:
+        for ref in refs:
             start, end = ref.span_start, ref.span_end
             if (
                 type(start) is not int

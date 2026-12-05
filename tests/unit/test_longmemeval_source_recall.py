@@ -1,7 +1,10 @@
 import json
 from pathlib import Path
 
-from tools.run_longmemeval_source_recall import cached_companion, reader_request, sanitized_export
+from contextlib import closing
+from engine.ingest import run_sqlite_import_job
+from engine.memory import SqliteAtomStore
+from tools.run_longmemeval_source_recall import cached_companion, reader_request, sanitized_export, stored_block
 from engine.retrieval.source_reference_selector import digest, encoded
 
 
@@ -40,3 +43,19 @@ def test_callback_reuses_native_cache_shape(tmp_path: Path):
     key = digest(encoded(envelope))
     path = tmp_path / "source-v2" / "handles" / "reduce" / "cache" / (key + ".json")
     assert json.loads(path.read_bytes()) == {"key": key, "answer": {"picks": []}}
+
+
+def test_reader_round_trips_only_turns_admitted_by_parser(tmp_path):
+    date = "2024-01-01T12:00:00+00:00"
+    conversation = {"id": "trip", "create_time_iso": date, "messages": [
+        {"id": "preface", "role": "assistant", "text": "Use this to inform your answer"},
+        {"id": "real", "role": "user", "text": "I moved my vacation to April."},
+    ]}
+    path = tmp_path / "export.json"
+    path.write_text(json.dumps({"conversations": [conversation]}), encoding="utf8")
+    db = tmp_path / "store.sqlite3"
+    assert run_sqlite_import_job(input_path=path, sqlite_path=db).ok
+    with closing(SqliteAtomStore(db)) as store:
+        assert stored_block(store, conversation, 1).splitlines()[1:] == [
+            "user: I moved my vacation to April."
+        ]

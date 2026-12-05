@@ -214,8 +214,7 @@ class DeterministicCandidateExtractor:
             self._skip("empty_text")
             return []
         source_text = turn.source_text
-        source_normalized, source_offsets = _normalize_with_offsets(source_text)
-        if source_normalized != raw_text:
+        if source_text != turn.text and _normalize_text(source_text, max_chars=None) != raw_text:
             # The stored raw quotation is the evidence authority. If the extraction
             # text does not align, emit nothing rather than claiming guessed spans.
             self._skip("unalignable_source_text")
@@ -236,38 +235,26 @@ class DeterministicCandidateExtractor:
             return []
 
         text = _normalize_text(raw_text)
-        base_tokens = _tokenize(text)
-        full_turn = self._build_candidate(
-            turn, text, tokens=base_tokens, confidence=confidence,
-            source_span=(source_offsets[0][0], source_offsets[len(text) - 1][1]),
-        )
-        if below_floor:
-            # A concise report can already qualify under the importer's explicit
-            # fact policy. Forward only the quoted full turn at its original score.
-            if not self.explicit_user_fact(full_turn):
-                self._skip("low_confidence")
-                return []
-            self.stats.candidates_emitted += 1
-            return [full_turn]
+        selections = [(0, text, _tokenize(text), confidence)]
+        if not below_floor:
+            for fragment in self._focused_fragments(turn, raw_text, full_tokens=full_tokens):
+                start = raw_text.find(fragment)
+                # A repeated normalized fragment has no uniquely attributable occurrence.
+                if start < 0 or raw_text.find(fragment, start + 1) >= 0:
+                    continue
+                tokens = _tokenize(fragment)
+                selections.append((start, fragment, tokens, max(confidence, self._confidence(tokens))))
 
-        candidates = [full_turn]
-        for fragment in self._focused_fragments(turn, raw_text, full_tokens=full_tokens):
-            start = raw_text.find(fragment)
-            # A repeated normalized fragment has no uniquely attributable occurrence.
-            # Keep the full-turn evidence rather than guessing or inflating recurrence.
-            if start < 0 or raw_text.find(fragment, start + 1) >= 0:
-                continue
-            fragment_tokens = _tokenize(fragment)
-            fragment_confidence = max(confidence, self._confidence(fragment_tokens))
-            candidates.append(
-                self._build_candidate(
-                    turn,
-                    fragment,
-                    tokens=fragment_tokens,
-                    confidence=fragment_confidence,
-                    source_span=(source_offsets[start][0], source_offsets[start + len(fragment) - 1][1]),
-                )
-            )
+        boundaries = {point for start, value, _, _ in selections for point in (start, start + len(value))}
+        offsets = _source_boundaries(source_text, boundaries) if source_text != raw_text else None
+        candidates = []
+        for start, value, tokens, score in selections:
+            end = start + len(value)
+            span = (offsets[start], offsets[end]) if offsets is not None else (start, end)
+            candidates.append(self._build_candidate(turn, value, tokens=tokens, confidence=score, source_span=span))
+        if below_floor and not self.explicit_user_fact(candidates[0]):
+            self._skip("low_confidence")
+            return []
         self.stats.candidates_emitted += len(candidates)
         return candidates
 
@@ -463,20 +450,21 @@ class DeterministicCandidateExtractor:
         return preferred[:3]
 
 
-def _normalize_with_offsets(text: str) -> tuple[str, list[tuple[int, int]]]:
-    """Collapse whitespace while retaining the raw bounds of every character."""
-    chars: list[str] = []
-    offsets: list[tuple[int, int]] = []
-    for match in re.finditer(r"\s+|\S", str(text or "")):
-        value = match.group()
-        if not chars and value.isspace():
-            continue
-        chars.append(" " if value.isspace() else value)
-        offsets.append(match.span())
-    if chars and chars[-1] == " ":
-        chars.pop()
-        offsets.pop()
-    return "".join(chars), offsets
+def _source_boundaries(text: str, boundaries: set[int]) -> dict[int, int]:
+    """Map selected trimmed span boundaries through whitespace folding."""
+    pending = iter(sorted(boundaries))
+    point = next(pending)
+    offsets = {}
+    normalized_start = 0
+    for word in re.finditer(r"\S+", text):
+        normalized_end = normalized_start + word.end() - word.start()
+        while point <= normalized_end:
+            offsets[point] = word.start() + point - normalized_start
+            point = next(pending, None)
+            if point is None:
+                return offsets
+        normalized_start = normalized_end + 1
+    raise ValueError("Candidate boundary outside aligned source text")
 
 
 def _normalize_text(text: str, *, max_chars: int | None = 1600) -> str:

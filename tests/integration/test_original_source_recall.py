@@ -123,6 +123,61 @@ def test_native_reimport_accepts_newline_change_after_cited_passage(tmp_path):
         assert refs and all(row.quote_text[ref.span_start:ref.span_end] == EVIDENCE for ref in refs)
 
 
+@pytest.mark.parametrize("one_batch", [True, False])
+def test_repeated_record_cannot_move_an_existing_citation(tmp_path, one_batch):
+    archive = tmp_path / "archive.json"
+    db = tmp_path / "replay.sqlite"
+    write_single_turn_archive(archive, EVIDENCE)
+    baseline = json.loads(archive.read_text(encoding="utf-8"))
+    if not one_batch:
+        assert run_sqlite_import_job(input_path=archive, sqlite_path=db).ok
+    before = db.read_bytes() if db.exists() else None
+    write_single_turn_archive(archive, EVIDENCE.replace("score inside", "score\r\ninside"))
+    if one_batch:
+        archive.write_text(json.dumps(baseline + json.loads(archive.read_text(encoding="utf-8"))), encoding="utf-8")
+
+    report = run_sqlite_import_job(input_path=archive, sqlite_path=db)
+
+    assert report.error_code == "INGEST_FAILURE"
+    assert report.counters.conversations_imported == 0
+    assert (db.read_bytes() if db.exists() else None) == before
+
+
+def test_repeated_record_can_update_uncited_text_in_same_batch(tmp_path):
+    archive = tmp_path / "archive.json"
+    db = tmp_path / "replay.sqlite"
+    write_single_turn_archive(archive, EVIDENCE)
+    baseline = json.loads(archive.read_text(encoding="utf-8"))
+    write_single_turn_archive(archive, EVIDENCE + "\r\n")
+    archive.write_text(json.dumps(baseline * 2 + json.loads(archive.read_text(encoding="utf-8"))), encoding="utf-8")
+    assert run_sqlite_import_job(input_path=archive, sqlite_path=db).ok
+    with closing(SqliteAtomStore(db)) as store:
+        row = store.fetch_literal_turn("chat", "u", sequence_index=0)
+        assert row.quote_text == EVIDENCE + "\r\n"
+        refs = [ref for atom in store.list_atoms() for ref in atom.source_refs]
+        assert refs and all(row.quote_text[ref.span_start:ref.span_end] == EVIDENCE for ref in refs)
+
+
+@pytest.mark.parametrize("safe_messages", [[], [{"role": "user", "id": "u", "text": "yes"}]])
+def test_partial_import_requires_a_conversation_with_source_material(tmp_path, safe_messages):
+    archive = tmp_path / "archive.json"
+    db = tmp_path / "mixed.sqlite"
+    archive.write_text(json.dumps([
+        {"id": "safe", "messages": safe_messages},
+        {"id": "rejected", "messages": [{"role": "user", "text": "password=example-canary"}]},
+    ]), encoding="utf-8")
+    report = run_sqlite_import_job(input_path=archive, sqlite_path=db, skip_unsafe_conversations=True)
+    assert report.counters.conversations_imported == bool(safe_messages)
+    assert report.counters.conversations_rejected_content_safety == 1
+    assert report.counters.persisted_add_or_update == 0
+    if safe_messages:
+        assert report.ok and report.partial_import
+        with closing(SqliteAtomStore(db)) as store:
+            assert store.fetch_literal_turn("safe", "u").quote_text == "yes"
+    else:
+        assert report.error_code == "CONTENT_SAFETY_REJECTED" and not db.exists()
+
+
 @pytest.fixture
 def multipart_archive(tmp_path):
     parts = [

@@ -7,7 +7,7 @@ from itertools import groupby
 from pathlib import Path
 import json
 import os
-from .precap_source import SYSTEM, LIMIT_BYTES, records, request, encoded, digest
+from .precap_source import SYSTEM, LIMIT_BYTES, records, records_for_refs, request, encoded, digest
 from ..contracts import SourceRef
 from ..memory import AtomStatus, SqliteAtomStore
 
@@ -128,6 +128,37 @@ def resolve_original(answer, question, when, archive, group, stage, part):
     return [mapping[h] for h in picks]
 
 
+def source_ref(row):
+    return SourceRef(row["source"], row["msg"], datetime.fromisoformat(row["date"]), row["start"], row["end"])
+
+
+def coordinate(ref):
+    return ref.source_id, ref.message_id, ref.span_start, ref.span_end, ref.timestamp
+
+
+def packet_current(group, store, owners):
+    expected_owners = {}
+    coordinates = {}
+    for row in group:
+        key = encoded(row)
+        owner = owners[key]
+        expected_owners[key] = owner
+        coordinates.setdefault(owner, set()).add(coordinate(source_ref(row)))
+
+    # A previous callback could have withdrawn an upcoming passage. Re-read
+    # only the owners and literal spans this callback is about to receive.
+    with store.write_batch() if isinstance(store, SqliteAtomStore) else nullcontext():
+        atoms_and_refs = []
+        for owner, wanted in coordinates.items():
+            try:
+                atom = store.get_atom(owner)
+            except KeyError:
+                return False
+            atoms_and_refs.append((atom, [ref for ref in atom.source_refs if coordinate(ref) in wanted]))
+        fresh, fresh_owners = source_manifest(records_for_refs(atoms_and_refs, store))
+    return fresh == group and fresh_owners == expected_owners
+
+
 def still_current(chosen, when, full, store, owners):
     # Check all replies together before using them or sending them to reduction.
     # Raw-only replacements need not change the native retriever's cache token.
@@ -139,21 +170,12 @@ def still_current(chosen, when, full, store, owners):
         fresh, fresh_owners = source_manifest(row for row in records(current, store) if eligible(row, when))
     if fresh != full or fresh_owners != owners:
         return False
-    coordinates = {
-        (r["source"], r["msg"], r["start"], r["end"], r["date"]) for r in chosen
-    }
+    coordinates = {coordinate(source_ref(r)) for r in chosen}
     for atom in atoms:
         if atom.status is AtomStatus.ACTIVE:
             continue
         for ref in atom.source_refs:
-            coordinate = (
-                ref.source_id,
-                ref.message_id,
-                ref.span_start,
-                ref.span_end,
-                ref.timestamp.isoformat() if ref.timestamp else None,
-            )
-            if coordinate in coordinates:
+            if coordinate(ref) in coordinates:
                 return False
     return True
 
@@ -174,19 +196,19 @@ class Selector:
         self.companion = companion
 
     def nominate(self, question, when, native_cache, store, protected):
-        self.trace = dict(status="protected", selected=[], packets=[])
-        if protected:
-            return {}
+        trace = dict(status="protected", selected=[], packets=[])
         try:
+            if protected:
+                return {}
             full = records(native_cache, store)
             recs = [r for r in full if eligible(r, when)]
-            self.trace["unavailable_at_clock"] = len(full) - len(recs)
+            trace["unavailable_at_clock"] = len(full) - len(recs)
             if not recs:
-                self.trace["status"] = "empty_archive"
+                trace["status"] = "empty_archive"
                 return {}
             recs, owners = source_manifest(recs)
             archive = digest(encoded(recs))
-            self.trace.update(
+            trace.update(
                 manifest=archive,
                 records=len(recs),
                 sources=len({r["source"] for r in recs}),
@@ -201,7 +223,7 @@ class Selector:
 
             packets = partition(recs, fits)
             if packets is None:
-                self.trace["status"] = "oversize_record"
+                trace["status"] = "oversize_record"
                 return {}
 
             def ask(stage, group, part):
@@ -223,7 +245,7 @@ class Selector:
                     records=len(group),
                     wire_bytes=len(encoded(body)),
                 )
-                self.trace["packets"].append(item)
+                trace["packets"].append(item)
                 if len(encoded(body)) > LIMIT_BYTES:
                     item["status"] = "oversize"
                     return None
@@ -258,32 +280,38 @@ class Selector:
                     item["picks"] = picks
                 return picks
 
-            first = [ask("first", g, i) for i, g in enumerate(packets)]
+            first = []
+            for i, group in enumerate(packets):
+                if i and self.companion is not None and not packet_current(group, store, owners):
+                    trace["status"] = "first_fallback"
+                    return {}
+                first.append(ask("first", group, i))
             if any(p is None for p in first):
-                self.trace["status"] = "first_fallback"
+                trace["status"] = "first_fallback"
                 return {}
             selected = [r for p in first for r in p]
             if selected and not still_current(selected, when, recs, store, owners):
-                self.trace["status"] = "first_fallback"
+                trace["status"] = "first_fallback"
                 return {}
             if len(selected) > 5:
                 chosen = {encoded(r) for r in selected}
                 group = [r for r in recs if encoded(r) in chosen]
                 selected = ask("reduce", group, 0)
                 if selected is None or (selected and not still_current(selected, when, recs, store, owners)):
-                    self.trace["status"] = "reduce_fallback"
+                    trace["status"] = "reduce_fallback"
                     return {}
-            self.trace.update(
+            trace.update(
                 status="applied" if selected else "abstain", selected=selected
             )
             nominations = {}
             for r in selected:
-                ref = SourceRef(r["source"], r["msg"], datetime.fromisoformat(r["date"]), r["start"], r["end"])
-                nominations.setdefault(owners[encoded(r)], []).append(ref)
+                nominations.setdefault(owners[encoded(r)], []).append(source_ref(r))
             return nominations
         except (ValueError, KeyError, TypeError, OSError):
-            self.trace["status"] = "unavailable"
+            trace["status"] = "unavailable"
             return {}
+        finally:
+            self.trace = trace
 
     @classmethod
     def environment(cls):

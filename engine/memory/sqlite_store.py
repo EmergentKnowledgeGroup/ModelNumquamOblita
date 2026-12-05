@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 from uuid import uuid4
 
-from ..contracts import AtomType, CandidateAtom, NormalizedTurn, contract_to_dict, source_ref_from_dict
+from ..contracts import AtomType, CandidateAtom, NormalizedTurn, SourceRef, contract_to_dict, source_ref_from_dict
 from .store import (
     AtomStatus,
     AtomStore,
@@ -931,6 +931,16 @@ class SqliteAtomStore:
             rows = self._conn.execute("SELECT * FROM atoms ORDER BY updated_at ASC").fetchall()
         return [self._row_to_atom(row) for row in rows]
 
+    def inactive_source_refs(self) -> list[SourceRef]:
+        """Read inactive owners' references through the atom status index."""
+        statuses = [status.value for status in AtomStatus if status is not AtomStatus.ACTIVE]
+        placeholders = ", ".join("?" for _ in statuses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT source_refs_json FROM atoms WHERE status IN ({placeholders})", statuses
+            ).fetchall()
+        return [source_ref_from_dict(ref) for row in rows for ref in json.loads(row["source_refs_json"])]
+
     def _has_public_raw_quotes(self) -> bool:
         return self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raw_context_public_quotes'"
@@ -1026,6 +1036,15 @@ class SqliteAtomStore:
         with self._lock:
             row = self._conn.execute(sql + " ORDER BY sequence_index LIMIT 1", params).fetchone()
         return self._raw_context_turn(row) if row is not None else None
+
+    def list_anonymous_literal_turns(self, source_id: str) -> list[RawContextTurn]:
+        """Read the stored positions and original wording of a source's unnamed turns."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM raw_context_turns WHERE source_id = ? AND message_id IS NULL",
+                (source_id,),
+            ).fetchall()
+        return [self._raw_context_turn(row) for row in rows]
 
     def _select_raw_context_rows(self, source_id: str, *, use_public_quotes: bool) -> list[sqlite3.Row]:
         quote = "raw.quote_text"

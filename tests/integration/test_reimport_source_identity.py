@@ -26,6 +26,56 @@ def import_records(archive, db, records, **options):
     return run_sqlite_import_job(input_path=archive, sqlite_path=db, **options)
 
 
+def anonymous_mapping(*texts):
+    return {"id": "chat", "mapping": {
+        str(i): {"message": {"author": {"role": "user"}, "text": text, "time": WHEN}}
+        for i, text in enumerate(texts)
+    }}
+
+
+def test_anonymous_append_preserves_cited_rows_across_imports(tmp_path):
+    archive, db = tmp_path / "archive.json", tmp_path / "store.sqlite"
+    second = "I prefer bringing my blue notebook to every Thursday rehearsal."
+    assert import_records(archive, db, [anonymous_mapping(EVIDENCE)]).ok
+    with closing(SqliteAtomStore(db)) as store:
+        original, = store.list_atoms()
+        assert original.source_refs[0].message_id is None
+
+    appended = import_records(archive, db, [anonymous_mapping(EVIDENCE, second, "OK")])
+    assert appended.ok, appended.error_message
+    with closing(SqliteAtomStore(db)) as store:
+        assert store.get_atom(original.atom_id) == original
+        assert {a.canonical_text for a in store.list_atoms()} == {EVIDENCE, second}
+        for i, text in enumerate((EVIDENCE, second)):
+            raw = store.fetch_literal_turn("chat", None, sequence_index=i)
+            assert raw.message_id is None and raw.quote_text == text
+
+    uncited_edit = import_records(archive, db, [anonymous_mapping(EVIDENCE, second, "Sure")])
+    assert uncited_edit.ok, uncited_edit.error_message
+    with closing(SqliteAtomStore(db)) as store:
+        assert store.fetch_literal_turn("chat", None, sequence_index=2).quote_text == "Sure"
+
+    for edited in [(EDITED, second), (EVIDENCE, "  " + second)]:
+        before = db.read_bytes()
+        rejected = import_records(archive, db, [anonymous_mapping(*edited)])
+        assert rejected.error_code == "INGEST_FAILURE"
+        assert rejected.counters.conversations_imported == 0
+        assert db.read_bytes() == before
+
+
+def test_anonymous_missing_raw_citation_rejects_unrelated_backfill(tmp_path):
+    archive, db = tmp_path / "archive.json", tmp_path / "store.sqlite"
+    config = default_config()
+    sidecar = replace(config.retrieval.raw_context_sidecar, write_enabled=False)
+    config = replace(config, retrieval=replace(config.retrieval, raw_context_sidecar=sidecar))
+    assert import_records(archive, db, [anonymous_mapping(EVIDENCE)], config=config).ok
+    before = db.read_bytes()
+    rejected = import_records(archive, db, [anonymous_mapping("", EDITED)])
+    assert rejected.error_code == "INGEST_FAILURE"
+    assert rejected.counters.conversations_imported == 0
+    assert db.read_bytes() == before
+
+
 @pytest.mark.parametrize("incoming", [EDITED, EVIDENCE])
 def test_citation_without_raw_turn_is_checked_before_backfill(tmp_path, incoming):
     archive, db = tmp_path / "archive.json", tmp_path / "store.sqlite"

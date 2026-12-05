@@ -12,6 +12,10 @@ from ..contracts import SourceRef
 from ..memory import AtomStatus, SqliteAtomStore
 
 
+class _StalePacket(Exception):
+    """The source of an outgoing companion packet changed."""
+
+
 def partition(recs, fits):
     packets = []
     current = []
@@ -96,11 +100,13 @@ def wire(arm, question, when, archive, group, stage, part):
     return body
 
 
-def source_manifest(rows):
+def source_manifest(rows, withdrawn):
     """Keep store-local atom identifiers out of original-source cache material."""
     originals = []
     owners = {}
     for row in rows:
+        if withdrawn and coordinate(source_ref(row)) in withdrawn:
+            continue
         original = {field: value for field, value in row.items() if field != "atom"}
         key = encoded(original)
         if key in owners:
@@ -136,6 +142,18 @@ def coordinate(ref):
     return ref.source_id, ref.message_id, ref.span_start, ref.span_end, ref.timestamp
 
 
+def withdrawn_coordinates(store):
+    if isinstance(store, SqliteAtomStore):
+        refs = store.inactive_source_refs()
+    else:
+        refs = (
+            ref for atom in store.list_atoms()
+            if atom.status is not AtomStatus.ACTIVE
+            for ref in atom.source_refs
+        )
+    return {coordinate(ref) for ref in refs}
+
+
 def packet_current(group, store, owners):
     expected_owners = {}
     coordinates = {}
@@ -145,8 +163,8 @@ def packet_current(group, store, owners):
         expected_owners[key] = owner
         coordinates.setdefault(owner, set()).add(coordinate(source_ref(row)))
 
-    # A previous callback could have withdrawn an upcoming passage. Re-read
-    # only the owners and literal spans this callback is about to receive.
+    # Re-read this packet's owners and literal spans, including withdrawals
+    # by a second owner that shares a coordinate with a passage in the packet.
     with store.write_batch() if isinstance(store, SqliteAtomStore) else nullcontext():
         atoms_and_refs = []
         for owner, wanted in coordinates.items():
@@ -155,11 +173,13 @@ def packet_current(group, store, owners):
             except KeyError:
                 return False
             atoms_and_refs.append((atom, [ref for ref in atom.source_refs if coordinate(ref) in wanted]))
-        fresh, fresh_owners = source_manifest(records_for_refs(atoms_and_refs, store))
+        fresh, fresh_owners = source_manifest(
+            records_for_refs(atoms_and_refs, store), withdrawn_coordinates(store)
+        )
     return fresh == group and fresh_owners == expected_owners
 
 
-def still_current(chosen, when, full, store, owners):
+def still_current(when, full, store, owners):
     # Check all replies together before using them or sending them to reduction.
     # Raw-only replacements need not change the native retriever's cache token.
     # SQLite's existing batch uses a deferred transaction. Only reads run in
@@ -167,17 +187,10 @@ def still_current(chosen, when, full, store, owners):
     with store.write_batch() if isinstance(store, SqliteAtomStore) else nullcontext():
         atoms = store.list_atoms()
         current = SimpleNamespace(prepared=[SimpleNamespace(atom=atom) for atom in atoms])
-        fresh, fresh_owners = source_manifest(row for row in records(current, store) if eligible(row, when))
-    if fresh != full or fresh_owners != owners:
-        return False
-    coordinates = {coordinate(source_ref(r)) for r in chosen}
-    for atom in atoms:
-        if atom.status is AtomStatus.ACTIVE:
-            continue
-        for ref in atom.source_refs:
-            if coordinate(ref) in coordinates:
-                return False
-    return True
+        fresh, fresh_owners = source_manifest(
+            (row for row in records(current, store) if eligible(row, when)), withdrawn_coordinates(store)
+        )
+    return fresh == full and fresh_owners == owners
 
 
 class Selector:
@@ -203,10 +216,10 @@ class Selector:
             full = records(native_cache, store)
             recs = [r for r in full if eligible(r, when)]
             trace["unavailable_at_clock"] = len(full) - len(recs)
+            recs, owners = source_manifest(recs, withdrawn_coordinates(store))
             if not recs:
                 trace["status"] = "empty_archive"
                 return {}
-            recs, owners = source_manifest(recs)
             archive = digest(encoded(recs))
             trace.update(
                 manifest=archive,
@@ -250,6 +263,9 @@ class Selector:
                     item["status"] = "oversize"
                     return None
                 if self.companion is not None:
+                    if not packet_current(group, store, owners):
+                        item["status"] = "stale"
+                        raise _StalePacket(stage)
                     try:
                         # Detached envelope: the callback cannot mutate the live binding.
                         answer = self.companion(json.loads(encoded(envelope)))
@@ -282,22 +298,19 @@ class Selector:
 
             first = []
             for i, group in enumerate(packets):
-                if self.companion is not None and not packet_current(group, store, owners):
-                    trace["status"] = "first_fallback"
-                    return {}
                 first.append(ask("first", group, i))
             if any(p is None for p in first):
                 trace["status"] = "first_fallback"
                 return {}
             selected = [r for p in first for r in p]
-            if selected and not still_current(selected, when, recs, store, owners):
+            if selected and not still_current(when, recs, store, owners):
                 trace["status"] = "first_fallback"
                 return {}
             if len(selected) > 5:
                 chosen = {encoded(r) for r in selected}
                 group = [r for r in recs if encoded(r) in chosen]
                 selected = ask("reduce", group, 0)
-                if selected is None or (selected and not still_current(selected, when, recs, store, owners)):
+                if selected is None or (selected and not still_current(when, recs, store, owners)):
                     trace["status"] = "reduce_fallback"
                     return {}
             trace.update(
@@ -307,6 +320,9 @@ class Selector:
             for r in selected:
                 nominations.setdefault(owners[encoded(r)], []).append(source_ref(r))
             return nominations
+        except _StalePacket as exc:
+            trace["status"] = f"{exc}_fallback"
+            return {}
         except (ValueError, KeyError, TypeError, OSError):
             trace["status"] = "unavailable"
             return {}

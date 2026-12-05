@@ -26,6 +26,11 @@ def passages(envelope):
     return [row for group in payload["conversations"] for row in group]
 
 
+def add_withdrawn_owner(store, ref, words):
+    other = store.add_candidate(CandidateAtom("other", AtomType.ATOMIC_FACT, words, [ref]))
+    store.tombstone_atom(other.atom_id, reason="withdrawn")
+
+
 def test_selected_reinforcement_anchors_result_and_keeps_original_store_order():
     store = AtomStore()
     words = "I left my music stand by the door."
@@ -169,7 +174,7 @@ def test_multiple_packets_validate_archive_once_and_recheck_raw_replacement(monk
 
 
 @pytest.mark.parametrize("offset_hours", [0, -4])
-def test_inactive_owner_with_the_selected_coordinate_denies_nomination(tmp_path, offset_hours):
+def test_inactive_owner_excludes_the_coordinate_before_dispatch(tmp_path, offset_hours):
     with closing(SqliteAtomStore(tmp_path / "owners.sqlite")) as store:
         words = "I left my music stand by the door."
         local_date = CLOCK.astimezone(timezone(timedelta(hours=offset_hours)))
@@ -179,13 +184,60 @@ def test_inactive_owner_with_the_selected_coordinate_denies_nomination(tmp_path,
         store.add_candidate(CandidateAtom(
             "second-owner", AtomType.ATOMIC_FACT, words, [SourceRef("chat", "m", CLOCK, 0, len(words))],
         ))
+        sent = []
         def select(envelope):
+            sent.extend(p["text"] for p in passages(envelope))
             return {"picks": [passages(envelope)[0]["h"]]}
+
+        native = MemoryRetriever(store).retrieve(QUESTION, now=CLOCK)
+        retriever = MemoryRetriever(store, source_reference_companion=select)
+        result = retriever.retrieve(QUESTION, now=CLOCK)
+        assert sent == []
+        assert result.memory_pack == native.memory_pack
+        assert not retriever.precap.trace["selected"]
+
+
+def test_mixed_archive_preserves_active_first_and_reduce_envelopes(monkeypatch, tmp_path):
+    monkeypatch.setattr(source_reference_selector, "LIMIT_BYTES", 4500)
+    with closing(SqliteAtomStore(tmp_path / "mixed.sqlite")) as store:
+        for i in range(6):
+            add_passage(store, str(i), "short", f"My rehearsal note {i}.", sequence=0)
+            add_passage(store, str(i), "long", f"Extra detail {i}: " + "X" * 1500, sequence=1)
+        seen = []
+        def select(envelope):
+            seen.append(envelope)
+            return {"picks": [p["h"] for p in passages(envelope) if p["text"].startswith("My rehearsal")][:5]}
 
         retriever = MemoryRetriever(store, source_reference_companion=select)
         retriever.retrieve(QUESTION, now=CLOCK)
-        assert retriever.precap.trace["status"] == "first_fallback"
-        assert not retriever.precap.trace["selected"]
+        assert retriever.precap.trace["status"] == "applied"
+        clean = seen[:]
+        assert [e["stage"] for e in clean] == ["first"] * 6 + ["reduce"]
+
+        withdrawn = add_passage(store, "private", "m", "I withdrew this rehearsal note.")
+        add_withdrawn_owner(store, withdrawn.source_refs[0], withdrawn.canonical_text)
+        seen.clear()
+        retriever.retrieve(QUESTION, now=CLOCK)
+        assert seen == clean
+        assert retriever.precap.trace["status"] == "applied"
+        assert len(retriever.precap.trace["selected"]) == 5
+
+        build_wire = source_reference_selector.wire
+
+        def withdraw_before_reduce(arm, question, when, archive, group, stage, part):
+            body = build_wire(arm, question, when, archive, group, stage, part)
+            if stage == "reduce":
+                row = group[0]
+                with closing(SqliteAtomStore(store.db_path)) as writer:
+                    add_withdrawn_owner(writer, source_reference_selector.source_ref(row), row["quote"])
+            return body
+
+        monkeypatch.setattr(source_reference_selector, "wire", withdraw_before_reduce)
+        seen.clear()
+        retriever.retrieve(QUESTION, now=CLOCK)
+        assert seen == clean[:-1]
+        assert retriever.precap.trace["status"] == "reduce_fallback"
+        assert retriever.precap.trace["selected"] == []
 
 
 def test_protected_reentrant_retrieval_preserves_outer_receipts():
@@ -226,7 +278,7 @@ def test_first_callback_rechecks_passages_after_packet_assembly(monkeypatch, tmp
         assert calls == []
 
 
-@pytest.mark.parametrize("change", ["tombstone", "replace_literal"])
+@pytest.mark.parametrize("change", ["tombstone", "replace_literal", "new_inactive_owner"])
 def test_companion_does_not_receive_a_withdrawn_upcoming_packet(monkeypatch, tmp_path, change):
     monkeypatch.setattr(source_reference_selector, "LIMIT_BYTES", 4500)
     with closing(SqliteAtomStore(tmp_path / "dispatch.sqlite")) as store:
@@ -238,6 +290,9 @@ def test_companion_does_not_receive_a_withdrawn_upcoming_packet(monkeypatch, tmp
             if not sent:
                 if change == "tombstone":
                     store.tombstone_atom(atoms[1].atom_id, reason="withdrawn")
+                elif change == "new_inactive_owner":
+                    with closing(SqliteAtomStore(store.db_path)) as writer:
+                        add_withdrawn_owner(writer, atoms[1].source_refs[0], words[1])
                 else:
                     store.record_raw_turn(NormalizedTurn(
                         "1", "user", "Replacement statement.", message_id="m", timestamp=CLOCK, sequence_index=0,

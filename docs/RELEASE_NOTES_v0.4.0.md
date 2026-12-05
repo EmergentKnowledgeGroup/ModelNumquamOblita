@@ -10,6 +10,8 @@ MNO now captures more source-backed details from imported conversations and can 
 
 With the local encoder enabled, a cold query can spend time encoding the archive. A long-lived host can call `retriever.prewarm(continuity_store=continuity)` after opening its store to pay that cost before the first query. Warm and cold retrieval consider the same passages. If the optional encoder cannot load, native retrieval remains available.
 
+When an active memory and a withdrawn memory point to the same passage, the selector leaves that passage out of the callback. It checks the source again before sending each packet, including the final selection among passages.
+
 For questions about dates, distinguish when a person reported something from when the event happened. “What did I say two days ago about rehearsal?” explicitly dates the report. “What did I say about the rehearsal two days ago?” can also date the rehearsal itself.
 
 ## Existing SQLite stores
@@ -19,6 +21,8 @@ An existing v0.3.0 database can be opened by v0.4.0. For JSON conversations, new
 MNO checks that a repeated source record preserves the passage at each existing citation. This also covers records repeated within one import. Some v0.3.0 citations used positions measured after Windows line endings had been normalized. If new text would move or replace a cited passage, MNO rolls back the import. The original database remains usable. To read the original archive with fresh offsets, import it into a separate store. Keep an ordinary SQLite backup before updating an installation. To roll back, reinstall the prior wheel and restore the pre-upgrade backup if the newer version wrote new data.
 
 An older store may retain a citation and its normalized wording without the original message. During reimport MNO can check that wording at the stored coordinates. The original whitespace spelling is recoverable only from a retained original or the source archive.
+
+Older mapping exports sometimes lack message IDs. On reimport, MNO uses the stored message positions, times and cited text to protect the original passages while accepting appended messages. If the store cannot establish which position a citation belongs to, the importer keeps the conservative citation check.
 
 ## Benchmark and distribution
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -23,9 +24,11 @@ from ..write_gate import (
     signature_from_fields,
     source_ref_signature,
 )
-from ..contracts import CandidateAtom, NormalizedTurn, WriteAction
+from ..contracts import CandidateAtom, NormalizedTurn, SourceRef, WriteAction
 from .extractor import DeterministicCandidateExtractor, _normalize_text
 from .parser import ConversationIngestor, _canonicalize_quote_text
+
+_CitedSpan = tuple[SourceRef, str]
 
 
 @dataclass(slots=True)
@@ -119,7 +122,8 @@ class ImportOrchestrator:
         counters = ImportCounters()
         refs_index, atom_index, existing_spans = self._seed_indexes(store)
         write_raw_context = self.config.retrieval.raw_context_sidecar.write_enabled
-        batch_spans: dict[tuple[str, str | None, int | None], list[tuple[int, int, str]]] = {}
+        batch_spans: dict[tuple[str, str | None, int | None], list[_CitedSpan]] = {}
+        anonymous_spans: dict[str, dict[int | None, list[_CitedSpan]]] = {}
         imported_conversations = 0
 
         try:
@@ -152,7 +156,14 @@ class ImportOrchestrator:
                             source_key = (maybe_turn.source_id.strip(), (maybe_turn.message_id or "").strip() or None)
                             # Named citations follow the message when its sequence changes.
                             citation_key = (*source_key, None if source_key[1] else (maybe_turn.sequence_index or 0))
-                            spans = existing_spans.get(source_key, []) + batch_spans.get(citation_key, [])
+                            spans = existing_spans.get(source_key, [])
+                            if spans and source_key[1] is None:
+                                source_id = source_key[0]
+                                if source_id not in anonymous_spans:
+                                    anonymous_spans[source_id] = self._anonymous_spans_by_sequence(store, source_id, spans)
+                                positions = anonymous_spans[source_id]
+                                spans = positions.get(citation_key[2], []) + positions.get(None, [])
+                            spans = spans + batch_spans.get(citation_key, [])
                             if spans:
                                 self._check_source_offsets(store, maybe_turn, spans)
                             store.record_raw_turn(maybe_turn)
@@ -187,7 +198,7 @@ class ImportOrchestrator:
                                     for ref in candidate.source_refs:
                                         if ref.span_start is not None and ref.span_end is not None:
                                             batch_spans.setdefault(citation_key, []).append(
-                                                (ref.span_start, ref.span_end, candidate.canonical_text)
+                                                (ref, candidate.canonical_text)
                                             )
                                 counters.persisted_add_or_update += 1
                                 refs_index.setdefault(signature, set()).update(
@@ -247,8 +258,34 @@ class ImportOrchestrator:
             )
 
     @staticmethod
+    def _anonymous_spans_by_sequence(
+        store: SqliteAtomStore, source_id: str, spans: list[_CitedSpan],
+    ) -> dict[int | None, list[_CitedSpan]]:
+        # Historical anonymous refs omit the sequence. Protect every position
+        # supported by the stored timestamp and passage. Unmatched refs still
+        # need the conservative check on a raw write or backfill.
+        by_time = defaultdict(list)
+        for row in store.list_anonymous_literal_turns(source_id):
+            by_time[row.timestamp].append(row)
+        positions = defaultdict(list)
+        for ref, canonical in spans:
+            matches = []
+            for row in by_time.get(ref.timestamp, ()):
+                if ref.span_end > len(row.quote_text):
+                    continue
+                passage = row.quote_text[ref.span_start:ref.span_end]
+                if _canonicalize_quote_text(passage) == canonical or (
+                    ref.span_start == 0 and ref.span_end == len(canonical)
+                    and _normalize_text(row.quote_text) == canonical
+                ):
+                    matches.append(row.sequence_index)
+            for sequence in matches or [None]:
+                positions[sequence].append((ref, canonical))
+        return positions
+
+    @staticmethod
     def _check_source_offsets(
-        store: SqliteAtomStore, turn: NormalizedTurn, spans: list[tuple[int, int, str]]
+        store: SqliteAtomStore, turn: NormalizedTurn, spans: list[_CitedSpan]
     ) -> None:
         """Preserve the passage that retained citations address on a raw upsert."""
         original = turn.source_text
@@ -266,7 +303,8 @@ class ImportOrchestrator:
                     stored_quotes.append(target.quote_text)
         if stored_quotes and all(text == original for text in stored_quotes):
             return
-        for start, end, canonical in spans:
+        for ref, canonical in spans:
+            start, end = ref.span_start, ref.span_end
             new = original[start:end]
             normalized = _canonicalize_quote_text(new)
             if stored_quotes:
@@ -292,9 +330,9 @@ class ImportOrchestrator:
             )
 
     def _seed_indexes(self, store: SqliteAtomStore) -> tuple[
-        dict[str, set[str]], dict[str, str], dict[tuple[str, str | None], list[tuple[int, int, str]]]
+        dict[str, set[str]], dict[str, str], dict[tuple[str, str | None], list[_CitedSpan]]
     ]:
-        existing_spans: dict[tuple[str, str | None], list[tuple[int, int, str]]] = {}
+        existing_spans: dict[tuple[str, str | None], list[_CitedSpan]] = {}
         refs_index: dict[str, set[str]] = {}
         atom_index: dict[str, str] = {}
         for atom in store.list_atoms():
@@ -309,13 +347,13 @@ class ImportOrchestrator:
             for ref in atom.source_refs:
                 if ref.span_start is not None and ref.span_end is not None:
                     existing_spans.setdefault((ref.source_id.strip(), (ref.message_id or "").strip() or None), []).append(
-                        (ref.span_start, ref.span_end, atom.canonical_text)
+                        (ref, atom.canonical_text)
                     )
         return refs_index, atom_index, existing_spans
 
     @staticmethod
     def _match_legacy_full_turn(
-        candidate: CandidateAtom, existing_spans: dict[tuple[str, str | None], list[tuple[int, int, str]]],
+        candidate: CandidateAtom, existing_spans: dict[tuple[str, str | None], list[_CitedSpan]],
         refs_index: dict[str, set[str]],
     ) -> CandidateAtom:
         """Use the v0.3.0 identity for Stage A only when its original citation exists."""
@@ -326,7 +364,10 @@ class ImportOrchestrator:
         if not spans:
             return candidate
         legacy_text = _normalize_text(candidate.canonical_text)
-        if legacy_text == candidate.canonical_text or (0, len(legacy_text), legacy_text) not in spans:
+        if legacy_text == candidate.canonical_text or not any(
+            stored.span_start == 0 and stored.span_end == len(legacy_text) and text == legacy_text
+            for stored, text in spans
+        ):
             return candidate
         old_ref = replace(ref, span_start=0, span_end=len(legacy_text))
         old = replace(candidate, canonical_text=legacy_text, source_refs=[old_ref])

@@ -3053,6 +3053,7 @@ class RuntimeSession:
                     retrieval_outcome = self._retrieve_ltm(
                         retrieval_text,
                         retrieval_override_active=retrieval_override_active,
+                        protected_route=high_risk,
                         profile_override=self._retrieval_profile_override(memory_pref, route_reason=route_reason),
                     )
                     retrieval = retrieval_outcome.retrieval
@@ -3083,6 +3084,7 @@ class RuntimeSession:
             retrieval_outcome = self._retrieve_ltm(
                 retrieval_text,
                 retrieval_override_active=retrieval_override_active,
+                protected_route=high_risk,
                 profile_override=self._retrieval_profile_override(memory_pref, route_reason=route_reason),
             )
             retrieval = retrieval_outcome.retrieval
@@ -3519,6 +3521,7 @@ class RuntimeSession:
                     retrieval_outcome = self._retrieve_ltm(
                         retrieval_text,
                         retrieval_override_active=retrieval_override_active,
+                        protected_route=high_risk,
                         profile_override=self._retrieval_profile_override(memory_pref, route_reason=route_reason),
                     )
                     retrieval = retrieval_outcome.retrieval
@@ -3546,6 +3549,7 @@ class RuntimeSession:
             retrieval_outcome = self._retrieve_ltm(
                 retrieval_text,
                 retrieval_override_active=retrieval_override_active,
+                protected_route=high_risk,
                 profile_override=self._retrieval_profile_override(memory_pref, route_reason=route_reason),
             )
             retrieval = retrieval_outcome.retrieval
@@ -4074,15 +4078,20 @@ class RuntimeSession:
         return ranked[0]
 
     def _evidence_summaries(self, text: str, *, role_hint: str, raw_context: str = "") -> tuple[str, str]:
-        clause = self._evidence_best_clause(text)
-        clause_compact = self._compact_text(clause, max_chars=180)
-        verbatim_source = str(raw_context or text or "")
-        verbatim = self._compact_text(verbatim_source, max_chars=320)
+        summary_max_chars = 180
+        summary = " ".join(str(text or "").split())
+        if len(summary) > summary_max_chars:
+            clause = self._evidence_best_clause(text)
+            summary = self._compact_text(clause, max_chars=summary_max_chars)
+        verbatim = (
+            self._truncate_text_preserving_spacing(raw_context, max_chars=320)
+            if raw_context else self._compact_text(text, max_chars=320)
+        )
         if role_hint == "user":
-            return f"User: {clause_compact}", verbatim
+            return f"User: {summary}", verbatim
         if role_hint == "assistant":
-            return f"Assistant: {clause_compact}", verbatim
-        return f"Memory: {clause_compact}", verbatim
+            return f"Assistant: {summary}", verbatim
+        return f"Memory: {summary}", verbatim
 
     def stats(self) -> RuntimeStats:
         with self._lock:
@@ -4743,7 +4752,9 @@ class RuntimeSession:
             return "verbatim_session_recall"
         return None
 
-    def _retriever_retrieve(self, query: str, *, profile_override: str | None = None) -> RetrievalResult:
+    def _retriever_retrieve(self, query: str, *, profile_override: str | None = None, protected_route: bool = False) -> RetrievalResult:
+        if (protected_route or profile_override) and isinstance(self.retriever, MemoryRetriever) and self.retriever.precap:
+            return self.retriever.retrieve(query, continuity_store=self.continuity_store, protected_route=True)
         if profile_override:
             try:
                 return self.retriever.retrieve(
@@ -4761,20 +4772,21 @@ class RuntimeSession:
         retrieval_text: str,
         *,
         retrieval_override_active: bool,
+        protected_route: bool = False,
         profile_override: str | None = None,
     ) -> RetrievalPassResult:
         if retrieval_override_active:
-            retrieval = self._retriever_retrieve(str(retrieval_text or "").strip(), profile_override=profile_override)
+            retrieval = self._retriever_retrieve(str(retrieval_text or "").strip(), profile_override=profile_override, protected_route=protected_route)
             return RetrievalPassResult(retrieval=retrieval, passes_used=1, stop_reason="override_single_pass")
-        return self._retrieve_ltm_multi_pass(retrieval_text, profile_override=profile_override)
+        return self._retrieve_ltm_multi_pass(retrieval_text, profile_override=profile_override, protected_route=protected_route)
 
-    def _retrieve_ltm_multi_pass(self, retrieval_text: str, *, profile_override: str | None = None) -> RetrievalPassResult:
+    def _retrieve_ltm_multi_pass(self, retrieval_text: str, *, profile_override: str | None = None, protected_route: bool = False) -> RetrievalPassResult:
         base_query = str(retrieval_text or "").strip()
         if not base_query:
-            retrieval = self._retriever_retrieve(retrieval_text, profile_override=profile_override)
+            retrieval = self._retriever_retrieve(retrieval_text, profile_override=profile_override, protected_route=protected_route)
             return RetrievalPassResult(retrieval=retrieval, passes_used=1, stop_reason="single_pass")
         if not self.ltm_multi_pass_enabled or self.ltm_max_passes <= 1:
-            retrieval = self._retriever_retrieve(base_query, profile_override=profile_override)
+            retrieval = self._retriever_retrieve(base_query, profile_override=profile_override, protected_route=protected_route)
             return RetrievalPassResult(retrieval=retrieval, passes_used=1, stop_reason="single_pass")
 
         best = None
@@ -4806,7 +4818,7 @@ class RuntimeSession:
                 if pass_idx > 0:
                     stop_reason = "query_budget_exceeded"
                     break
-            result = self._retriever_retrieve(query, profile_override=profile_override)
+            result = self._retriever_retrieve(query, profile_override=profile_override, protected_route=protected_route)
             passes_used += 1
             seen_queries.add(query)
             match_max, match_mean = self._query_match_stats(result)
@@ -4815,7 +4827,7 @@ class RuntimeSession:
                 best = result
                 best_key = key
         if best is None:
-            retrieval = self._retriever_retrieve(retrieval_text, profile_override=profile_override)
+            retrieval = self._retriever_retrieve(retrieval_text, profile_override=profile_override, protected_route=protected_route)
             return RetrievalPassResult(retrieval=retrieval, passes_used=1, stop_reason="single_pass")
         if passes_used <= 1 and stop_reason == "max_passes_reached":
             stop_reason = "single_pass"

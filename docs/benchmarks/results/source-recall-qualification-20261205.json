@@ -1,0 +1,196 @@
+{
+  "engine_commit": "b4ade1bf93602dab8e1d0fe0f2991340f9719d59",
+  "matched_public_baseline": "4851f101d09fa82cd06824b8c06453787ee2d82e",
+  "longmemeval_s": {
+    "full_replay_engine_commit": "35df6c33619d8f262c3723beb0c6518d6e14ba3e",
+    "release_equivalence": "The only subsequent engine change protects existing citations when reimporting messages without IDs. Each of the 500 histories started with an empty database. All 246738 parsed turns had message IDs, and no source/message ID pair repeated within a history.",
+    "dataset_sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+    "evaluator_sha256": "ecce9c4c79dc89d99534ac17b383a5cbb5b9f0c69ee98adaf0684742e3d95251",
+    "judge": "gpt-4o-2024-08-06",
+    "source_selector_and_reader": "claude-haiku-5-5, high",
+    "published_comparator_git_commit": "4d8d35c0c22306a8b73b0300529599bf1416ebdf",
+    "correct_by_group": {
+      "overall": {
+        "n": 500,
+        "mno_first": 449,
+        "mno_repeat": 447,
+        "published_harness": 399,
+        "published_raw": 355
+      },
+      "knowledge-update": {
+        "n": 78,
+        "mno_first": 77,
+        "mno_repeat": 77,
+        "published_harness": 74,
+        "published_raw": 69
+      },
+      "multi-session": {
+        "n": 133,
+        "mno_first": 112,
+        "mno_repeat": 111,
+        "published_harness": 84,
+        "published_raw": 77
+      },
+      "single-session-assistant": {
+        "n": 56,
+        "mno_first": 56,
+        "mno_repeat": 56,
+        "published_harness": 50,
+        "published_raw": 53
+      },
+      "single-session-preference": {
+        "n": 30,
+        "mno_first": 23,
+        "mno_repeat": 23,
+        "published_harness": 12,
+        "published_raw": 15
+      },
+      "single-session-user": {
+        "n": 70,
+        "mno_first": 65,
+        "mno_repeat": 66,
+        "published_harness": 66,
+        "published_raw": 62
+      },
+      "temporal-reasoning": {
+        "n": 133,
+        "mno_first": 116,
+        "mno_repeat": 114,
+        "published_harness": 113,
+        "published_raw": 79
+      },
+      "abstention": {
+        "n": 30,
+        "mno_first": 29,
+        "mno_repeat": 29,
+        "published_harness": 28,
+        "published_raw": 30
+      }
+    },
+    "source_coverage": {
+      "internal_500": {
+        "5": {
+          "n": 500,
+          "any": 499,
+          "all": 481,
+          "mean_ndcg": 0.9791849071461193
+        },
+        "10": {
+          "n": 500,
+          "any": 499,
+          "all": 490,
+          "mean_ndcg": 0.9817124618152269
+        }
+      },
+      "authors_470": {
+        "5": {
+          "n": 470,
+          "any": 469,
+          "all": 453,
+          "mean_ndcg": 0.9813011145095493
+        },
+        "10": {
+          "n": 470,
+          "any": 469,
+          "all": 460,
+          "mean_ndcg": 0.983166911376186
+        }
+      },
+      "abstention_30": {
+        "5": {
+          "n": 30,
+          "any": 30,
+          "all": 28,
+          "mean_ndcg": 0.9460309917857153
+        },
+        "10": {
+          "n": 30,
+          "any": 30,
+          "all": 30,
+          "mean_ndcg": 0.9589260853602
+        }
+      }
+    },
+    "estimated_anthropic_usd_full_source_plus_one_reader": {
+      "first": 12.2639015,
+      "second": 12.2652245
+    },
+    "recorded_predictions_sha256_by_reading": [
+      "51f7bc3b79ce60f99e840fa03e0cba1b14ebf82593ad5cb2d510d97ec50ec86c",
+      "3898ceaa1ed3d3634c5b32eb9404053602a2543d5958b45dd67726dfca722a34"
+    ],
+    "source_receipt_sha256": "06483923e4798e646e89a9d734e7a6a065df23465ab5a6d4d86f07f4b8b2819a",
+    "paired_audit_sha256": "e52524cd10816859dc485bab62cf02fd4a36a355893f7ba126da07e8075a72f4"
+  },
+  "locomo": {
+    "dataset_sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
+    "questions": 1986,
+    "retrieval_eligible": 1982,
+    "histories": 10,
+    "settings": {
+      "profiles": [
+        "auto"
+      ],
+      "enable_ann": true,
+      "ann_top_k": 16,
+      "ann_max_latency_ms": 35,
+      "enable_helper_lanes": [],
+      "skip_adversarial": false,
+      "emit_ptl_trace": false,
+      "limit_conversations": 0,
+      "limit_questions": 0,
+      "PYTHONHASHSEED": "0"
+    },
+    "metrics": {
+      "public_0_3_0": {
+        "eligible_source_recall_at_1": 0.2639,
+        "eligible_source_recall_at_5": 0.5131,
+        "eligible_source_recall_at_10": 0.6604,
+        "eligible_mrr": 0.3803,
+        "eligible_gold_source_present_in_store_rate": 0.9894,
+        "eligible_gold_source_shortlisted_rate": 0.774
+      },
+      "release": {
+        "eligible_source_recall_at_1": 0.5969,
+        "eligible_source_recall_at_5": 0.8582,
+        "eligible_source_recall_at_10": 0.9339,
+        "eligible_mrr": 0.7119,
+        "eligible_gold_source_present_in_store_rate": 1.0,
+        "eligible_gold_source_shortlisted_rate": 0.9576
+      }
+    },
+    "paired_counts": {
+      "source_recall_at_1": {
+        "gains": 750,
+        "regressions": 90,
+        "unchanged": 1146
+      },
+      "source_recall_at_5": {
+        "gains": 760,
+        "regressions": 76,
+        "unchanged": 1150
+      },
+      "source_recall_at_10": {
+        "gains": 579,
+        "regressions": 37,
+        "unchanged": 1370
+      },
+      "mrr": {
+        "gains": 1159,
+        "regressions": 254,
+        "unchanged": 573
+      },
+      "gold_source_present_in_store": {
+        "gains": 21,
+        "regressions": 0,
+        "unchanged": 1965
+      },
+      "gold_source_shortlisted": {
+        "gains": 394,
+        "regressions": 30,
+        "unchanged": 1562
+      }
+    },
+    "paired_audit_sha256": "341093f83aad790155bd2b899c5a14db0e4d2d829e6be391d772dff524d462aa"
+  }
+}

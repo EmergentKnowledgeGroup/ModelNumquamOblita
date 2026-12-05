@@ -48,7 +48,7 @@ def format_raw_context_slice(turns: Iterable[RawContextTurn], *, max_chars: int)
             continue
         lines.append(f"{label}: {text}")
         count += 1
-    payload = "\n".join(lines).strip()
+    payload = "\n".join(lines)
     if len(payload) > max(1, int(max_chars)):
         payload = payload[: max(1, int(max_chars)) - 1].rstrip() + "…"
     return payload, count

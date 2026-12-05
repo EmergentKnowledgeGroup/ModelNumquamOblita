@@ -9,7 +9,13 @@ from engine.config import default_config
 from engine.contracts import AtomType, CandidateAtom, NormalizedTurn, SourceRef, contract_to_dict
 from engine.memory import AtomStatus, AtomStore
 from engine.retrieval import MemoryRetriever, RetrievalScoredAtom
-from engine.retrieval.engine import _focus_query_tokens
+from engine.retrieval.engine import _focus_query_tokens, _relative_time_hint
+
+
+def test_relative_dates_in_quoted_text_are_literal():
+    assert _relative_time_hint('Find the phrase "I said two days ago"') is None
+    hint = _relative_time_hint('Find “I said two days ago”. What did I say three days ago?')
+    assert hint is not None and hint.report_time and hint.target_age_days == 3
 
 
 class _CountingStore(AtomStore):

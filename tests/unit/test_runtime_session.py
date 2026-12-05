@@ -4958,7 +4958,7 @@ def test_runtime_session_explicit_quote_query_uses_raw_context_excerpt() -> None
             message_id='quote_runtime_msg',
             role='assistant',
             text='I told you the nebula plan was paused.',
-            quote_text='  I told you the nebula plan was paused.  ',
+            quote_text='  I told you the nebula plan was paused.\r\n  We meet on Friday.  ',
             sequence_index=0,
         )
     )
@@ -4974,5 +4974,10 @@ def test_runtime_session_explicit_quote_query_uses_raw_context_excerpt() -> None
     try:
         trace = runtime.handle_turn('what exactly did you say about the nebula plan?')
         assert 'Assistant:   I told you the nebula plan was paused.' in trace.response_text
+        package = runtime.build_context_package(
+            'what exactly did you say about the nebula plan?', package_version='v2'
+        )
+        evidence = package['ltm_evidence']
+        assert any('nebula plan was paused.\r\n  We meet on Friday.' in row['verbatim'] for row in evidence)
     finally:
         runtime.close()

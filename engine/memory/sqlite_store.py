@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 from uuid import uuid4
 
-from ..contracts import AtomType, CandidateAtom, NormalizedTurn, contract_to_dict, source_ref_from_dict
+from ..contracts import AtomType, CandidateAtom, NormalizedTurn, SourceRef, contract_to_dict, source_ref_from_dict
 from .store import (
     AtomStatus,
     AtomStore,
@@ -22,6 +22,7 @@ from .store import (
     ProvenanceEvent,
     RawContextTurn,
     RecognitionRecord,
+    _public_quote_override,
     half_life_days_for_atom_type,
 )
 
@@ -930,6 +931,21 @@ class SqliteAtomStore:
             rows = self._conn.execute("SELECT * FROM atoms ORDER BY updated_at ASC").fetchall()
         return [self._row_to_atom(row) for row in rows]
 
+    def inactive_source_refs(self) -> list[SourceRef]:
+        """Read inactive owners' references through the atom status index."""
+        statuses = [status.value for status in AtomStatus if status is not AtomStatus.ACTIVE]
+        placeholders = ", ".join("?" for _ in statuses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT source_refs_json FROM atoms WHERE status IN ({placeholders})", statuses
+            ).fetchall()
+        return [source_ref_from_dict(ref) for row in rows for ref in json.loads(row["source_refs_json"])]
+
+    def _has_public_raw_quotes(self) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raw_context_public_quotes'"
+        ).fetchone() is not None
+
     def record_raw_turn(self, turn: NormalizedTurn) -> RawContextTurn:
         source_id = str(turn.source_id or "").strip()
         message_id = str(turn.message_id or "").strip() or None
@@ -941,9 +957,10 @@ class SqliteAtomStore:
             message_id=message_id,
             sequence_index=sequence_index,
             role=str(turn.role or "").strip().lower(),
-            quote_text=str(turn.quote_text if turn.quote_text is not None else turn.text),
+            quote_text=turn.source_text,
             timestamp=turn.timestamp,
         )
+        public_quote = _public_quote_override(turn, record.quote_text)
         with self._lock, self._write_scope():
             self._conn.execute(
                 """
@@ -969,7 +986,82 @@ class SqliteAtomStore:
                     record.timestamp.isoformat() if record.timestamp else None,
                 ),
             )
+            # The raw upsert starts a write transaction even outside a batch.
+            # Keep optional table creation and quote changes in that transaction.
+            has_public_quotes = self._has_public_raw_quotes()
+            if public_quote is not None:
+                if not has_public_quotes:
+                    self._conn.execute(
+                        """
+                        CREATE TABLE raw_context_public_quotes (
+                            turn_key TEXT PRIMARY KEY REFERENCES raw_context_turns(turn_key) ON DELETE CASCADE,
+                            quote_text TEXT NOT NULL
+                        )
+                        """
+                    )
+                self._conn.execute(
+                    """
+                    INSERT INTO raw_context_public_quotes (turn_key, quote_text) VALUES (?, ?)
+                    ON CONFLICT(turn_key) DO UPDATE SET quote_text = excluded.quote_text
+                    """,
+                    (turn_key, public_quote),
+                )
+            elif has_public_quotes:
+                self._conn.execute("DELETE FROM raw_context_public_quotes WHERE turn_key = ?", (turn_key,))
         return record
+
+    @staticmethod
+    def _raw_context_turn(row: sqlite3.Row) -> RawContextTurn:
+        return RawContextTurn(
+            source_id=str(row["source_id"]),
+            conversation_id=str(row["conversation_id"] or "").strip() or None,
+            message_id=str(row["message_id"] or "").strip() or None,
+            sequence_index=int(row["sequence_index"]),
+            role=str(row["role"]),
+            quote_text=str(row["quote_text"]),
+            timestamp=datetime.fromisoformat(str(row["timestamp"])) if row["timestamp"] else None,
+        )
+
+    def fetch_literal_turn(
+        self, source_id: str, message_id: str | None, *, sequence_index: int | None = None,
+    ) -> RawContextTurn | None:
+        """Use the source/message index to read the first exact literal match."""
+        # Otherwise ORDER BY/LIMIT can make SQLite scan the source/sequence
+        # index from the beginning of the conversation for every message.
+        sql = "SELECT * FROM raw_context_turns INDEXED BY idx_raw_context_source_msg WHERE source_id = ? AND message_id IS ?"
+        params = (source_id, message_id)
+        if sequence_index is not None:
+            sql += " AND sequence_index = ?"
+            params += (sequence_index,)
+        with self._lock:
+            row = self._conn.execute(sql + " ORDER BY sequence_index LIMIT 1", params).fetchone()
+        return self._raw_context_turn(row) if row is not None else None
+
+    def list_anonymous_literal_turns(self, source_id: str) -> list[RawContextTurn]:
+        """Read the stored positions and original wording of a source's unnamed turns."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM raw_context_turns WHERE source_id = ? AND message_id IS NULL",
+                (source_id,),
+            ).fetchall()
+        return [self._raw_context_turn(row) for row in rows]
+
+    def _select_raw_context_rows(self, source_id: str, *, use_public_quotes: bool) -> list[sqlite3.Row]:
+        quote = "raw.quote_text"
+        public_quotes = ""
+        if use_public_quotes:
+            quote = "COALESCE(public.quote_text, raw.quote_text)"
+            public_quotes = "LEFT JOIN raw_context_public_quotes AS public ON public.turn_key = raw.turn_key"
+        return self._conn.execute(
+            f"""
+            SELECT raw.source_id, raw.conversation_id, raw.message_id, raw.sequence_index,
+                   raw.role, {quote} AS quote_text, raw.timestamp
+            FROM raw_context_turns AS raw {public_quotes}
+            WHERE raw.source_id = ?
+            ORDER BY raw.sequence_index ASC
+            """,
+            (source_id,),
+        ).fetchall()
 
     def fetch_raw_context_slice(
         self,
@@ -981,34 +1073,24 @@ class SqliteAtomStore:
         after: int = 1,
         max_turns: int = 3,
         max_chars: int = 1200,
+        literal_source: bool = False,
     ) -> list[RawContextTurn]:
         source_key = str(source_id or "").strip()
         if not source_key:
             return []
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT source_id, conversation_id, message_id, sequence_index, role, quote_text, timestamp
-                FROM raw_context_turns
-                WHERE source_id = ?
-                ORDER BY sequence_index ASC
-                """,
-                (source_key,),
-            ).fetchall()
+            if literal_source:
+                rows = self._select_raw_context_rows(source_key, use_public_quotes=False)
+            else:
+                # Read the optional schema and the corresponding rows in one snapshot.
+                self._conn.execute("SAVEPOINT read_public_raw_quotes")
+                try:
+                    rows = self._select_raw_context_rows(source_key, use_public_quotes=self._has_public_raw_quotes())
+                finally:
+                    self._conn.execute("RELEASE read_public_raw_quotes")
         if not rows:
             return []
-        turns = [
-            RawContextTurn(
-                source_id=str(row["source_id"]),
-                conversation_id=str(row["conversation_id"] or "").strip() or None,
-                message_id=str(row["message_id"] or "").strip() or None,
-                sequence_index=int(row["sequence_index"]),
-                role=str(row["role"]),
-                quote_text=str(row["quote_text"]),
-                timestamp=datetime.fromisoformat(str(row["timestamp"])) if row["timestamp"] else None,
-            )
-            for row in rows
-        ]
+        turns = [self._raw_context_turn(row) for row in rows]
         center = None
         target_message_id = str(message_id or "").strip() or None
         if target_message_id is not None:

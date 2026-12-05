@@ -1121,7 +1121,22 @@ def test_explore_peek_prefers_anchor_specific_atoms_over_shared_high_conf_header
         stop_runtime_server(server, thread, runtime=runtime)
 
 
-def test_wizard_publish_requires_explicit_review_decisions(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("user_text", "assistant_text", "expect_pending", "expected_error"),
+    [
+        ("Hello.", "Hi.", False, "review draft cards before publishing"),
+        (
+            "Remember that I prefer tea at night.",
+            "I will keep that preference grounded in direct evidence.",
+            True,
+            "every review card must be approved, edited, or rejected before publish",
+        ),
+    ],
+    ids=["empty-draft", "pending-decision"],
+)
+def test_wizard_publish_requires_explicit_review_decisions(
+    tmp_path: Path, user_text: str, assistant_text: str, expect_pending: bool, expected_error: str
+) -> None:
     store = AtomStore()
     store.add_candidate(_candidate("p1", "You prefer tea in late sessions.", "conv_p1", "preference"))
     continuity = ContinuityStore()
@@ -1148,8 +1163,8 @@ def test_wizard_publish_requires_explicit_review_decisions(tmp_path: Path) -> No
                         {
                             "id": "conv_publish_guard",
                             "messages": [
-                                {"role": "user", "text": "Remember that I prefer tea at night."},
-                                {"role": "assistant", "text": "I will keep that preference grounded in direct evidence."},
+                                {"role": "user", "text": user_text},
+                                {"role": "assistant", "text": assistant_text},
                             ],
                         }
                     ]
@@ -1163,9 +1178,11 @@ def test_wizard_publish_requires_explicit_review_decisions(tmp_path: Path) -> No
         built = _json_post(f"{base}/api/wizard/build/run", {"run_id": run_id, "store_path": str(store_path)})
         assert Path(str(built.get("draft_path") or "")).exists()
 
+        state = _json_get(f"{base}/api/wizard/state?run_id={quote(run_id)}")["state"]
+        assert bool(state["review_state"]["pending_count"]) == expect_pending
         status, payload = _json_post_error(f"{base}/api/wizard/review/compile", {"run_id": run_id, "reviewer": "runtime_ui"})
         assert status == 400
-        assert "review draft cards before publishing" in str(payload.get("error") or "").lower()
+        assert expected_error in str(payload.get("error") or "").lower()
     finally:
         stop_runtime_server(server, thread, runtime=runtime)
 

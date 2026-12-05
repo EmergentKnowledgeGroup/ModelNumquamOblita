@@ -10,7 +10,7 @@ MNO now captures more source-backed details from imported conversations and can 
 
 ## Existing SQLite stores
 
-An existing v0.3.0 database can be opened by v0.4.0. New imports retain literal source text for citation offsets. Existing callers of `fetch_raw_context_slice` still receive normalized line endings. Callers applying source offsets can request `literal_source=True`.
+An existing v0.3.0 database can be opened by v0.4.0. New imports retain literal source text for citation offsets. Existing callers of `fetch_raw_context_slice` receive the same public quote as in v0.3.0, including the separator between message parts. Callers applying source offsets can request `literal_source=True`. When the public and literal texts differ, the store saves the difference alongside the original. In a local SQLite microbenchmark, default quote reads took 61–64 microseconds versus 48–52 before this compatibility change. Literal reads took 50–55 microseconds versus 49–52.
 
 Some older citations used positions measured after Windows line endings had been normalized. Reimporting that same archive over the existing store could move a citation. If MNO detects this conflict, it rolls back the import and explains how to import the original archive into a separate store. The original database remains usable. Keep an ordinary SQLite backup before updating an installation. To roll back, reinstall the prior wheel and restore the pre-upgrade backup if the newer version wrote new data.
 

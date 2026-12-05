@@ -1,5 +1,6 @@
 """Optional local-cache source reference selection. No provider or network client."""
 
+from contextlib import nullcontext
 from datetime import datetime
 from types import SimpleNamespace
 from itertools import groupby
@@ -8,7 +9,7 @@ import json
 import os
 from .precap_source import SYSTEM, LIMIT_BYTES, records, request, encoded, digest
 from ..contracts import SourceRef
-from ..memory import AtomStatus
+from ..memory import AtomStatus, SqliteAtomStore
 
 
 def partition(recs, fits):
@@ -130,9 +131,12 @@ def resolve_original(answer, question, when, archive, group, stage, part):
 def still_current(chosen, when, full, store, owners):
     # Check all replies together before using them or sending them to reduction.
     # Raw-only replacements need not change the native retriever's cache token.
-    atoms = store.list_atoms()
-    current = SimpleNamespace(prepared=[SimpleNamespace(atom=atom) for atom in atoms])
-    fresh, fresh_owners = source_manifest(row for row in records(current, store) if eligible(row, when))
+    # SQLite's existing batch uses a deferred transaction. Only reads run in
+    # this scope, so atoms and their raw turns share one snapshot in WAL mode.
+    with store.write_batch() if isinstance(store, SqliteAtomStore) else nullcontext():
+        atoms = store.list_atoms()
+        current = SimpleNamespace(prepared=[SimpleNamespace(atom=atom) for atom in atoms])
+        fresh, fresh_owners = source_manifest(row for row in records(current, store) if eligible(row, when))
     if fresh != full or fresh_owners != owners:
         return False
     coordinates = {

@@ -31,6 +31,7 @@ def test_selected_reinforcement_anchors_result_and_keeps_original_store_order():
     words = "I left my music stand by the door."
     atom = add_passage(store, "a", "first", words, date=CLOCK - timedelta(days=1))
     add_passage(store, "b", "second", words)
+
     def select(envelope):
         chosen = next(p for p in passages(envelope) if p["date"] == CLOCK.isoformat())
         return {"picks": [chosen["h"]]}
@@ -47,6 +48,7 @@ def test_incomparable_date_skips_only_its_passage():
     add_passage(store, "a", "bad-clock", "A recital without a time zone.", date=CLOCK.replace(tzinfo=None))
     add_passage(store, "b", "valid", "I left my music stand by the door.")
     seen = []
+
     def select(envelope):
         seen.extend(passages(envelope))
         return {"picks": [seen[0]["h"]]}
@@ -65,6 +67,7 @@ def test_optional_encoder_failure_preserves_native_results(monkeypatch, caplog, 
     monkeypatch.delenv("MNO_DENSE_MODEL", raising=False)
     native = MemoryRetriever(store).retrieve(QUESTION, now=CLOCK)
     monkeypatch.setenv("MNO_DENSE_MODEL", "local-encoder")
+
     class BrokenEncoder:
         def encode(self, text):
             raise RuntimeError("inference unavailable")
@@ -134,12 +137,14 @@ def test_multiple_packets_validate_archive_once_and_recheck_raw_replacement(monk
     monkeypatch.setattr(source_reference_selector, "LIMIT_BYTES", 4500)
     original = source_reference_selector.records
     reads = []
+
     def count_records(*args):
         reads.append(1)
         return original(*args)
 
     monkeypatch.setattr(source_reference_selector, "records", count_records)
     calls = []
+
     def select(envelope):
         calls.append(envelope)
         return {"picks": [passages(envelope)[0]["h"]]}
@@ -159,4 +164,22 @@ def test_multiple_packets_validate_archive_once_and_recheck_raw_replacement(monk
 
     retriever = MemoryRetriever(store, source_reference_companion=replace_raw)
     retriever.retrieve(QUESTION, now=CLOCK)
+    assert retriever.precap.trace["status"] == "first_fallback"
     assert retriever.precap.trace["selected"] == []
+
+
+def test_inactive_owner_with_the_selected_coordinate_denies_nomination(tmp_path):
+    with closing(SqliteAtomStore(tmp_path / "owners.sqlite")) as store:
+        words = "I left my music stand by the door."
+        previous = add_passage(store, "chat", "m", words)
+        store.tombstone_atom(previous.atom_id, reason="withdrawn")
+        store.add_candidate(CandidateAtom(
+            "second-owner", AtomType.ATOMIC_FACT, words, previous.source_refs,
+        ))
+        def select(envelope):
+            return {"picks": [passages(envelope)[0]["h"]]}
+
+        retriever = MemoryRetriever(store, source_reference_companion=select)
+        retriever.retrieve(QUESTION, now=CLOCK)
+        assert retriever.precap.trace["status"] == "first_fallback"
+        assert not retriever.precap.trace["selected"]

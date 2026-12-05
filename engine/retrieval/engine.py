@@ -23,6 +23,8 @@ from .ann_sidecar import (
     RetrievalAnnTelemetry,
 )
 from .raw_sidecar import format_raw_context_slice, is_raw_context_query
+from .source_reference_selector import Selector
+from .dense_channel import dense_ranks, fuse_ranks
 
 if TYPE_CHECKING:
     from ..continuity import ContinuityStore
@@ -98,6 +100,10 @@ _NAME_TOKEN_RE = re.compile(r"\b[A-Z][a-z]{2,}\b")
 _RELATIVE_TIME_TARGET_RE = re.compile(
     r"\b(?:(?P<num>\d+|one|two|three|four|five|six|seven|eight|nine|ten)|(?P<couple>a couple(?: of)?))\s+"
     r"(?P<unit>day|days|week|weeks|month|months)\s+ago\b"
+)
+_REPORT_TIME_PREFIX_RE = re.compile(
+    r"\b(?:did\s+i\s+(?:say|mention|report|write|note|tell\s+you)|"
+    r"i\s+(?:said|mentioned|reported|wrote|noted|told\s+you))\s+$"
 )
 _NAME_TOKEN_IGNORE = {
     "Actually",
@@ -322,7 +328,11 @@ def _relative_time_hint(query_text: str) -> "_TemporalQueryHint | None":
             elif unit.startswith("month"):
                 factor = 30.0
                 tolerance = 9.0
-            return _TemporalQueryHint(target_age_days=float(quantity) * factor, tolerance_days=tolerance)
+            return _TemporalQueryHint(
+                target_age_days=float(quantity) * factor,
+                tolerance_days=tolerance,
+                report_time=bool(_REPORT_TIME_PREFIX_RE.search(lowered[:match.start()])),
+            )
     if "past month" in lowered or "this month" in lowered:
         return _TemporalQueryHint(within_age_days=31.0)
     if "past week" in lowered or "this week" in lowered:
@@ -333,7 +343,22 @@ def _relative_time_hint(query_text: str) -> "_TemporalQueryHint | None":
 def _relative_time_alignment(atom: MemoryAtom, now: datetime, hint: "_TemporalQueryHint | None") -> float:
     if hint is None:
         return 0.0
-    age_days = max((now - atom.updated_at).total_seconds() / 86400.0, 0.0)
+    timestamp = atom.updated_at
+    if hint.report_time:
+        # The primary ref anchors the rendered citation and raw context. A
+        # reinforced atom must not borrow another occurrence's timestamp.
+        primary = atom.source_refs[0]
+        timestamp = primary.timestamp
+        if (
+            "user" not in atom.entities
+            or "assistant" in atom.entities
+            or not primary.message_id
+            or timestamp is None
+            or timestamp.utcoffset() is None
+            or timestamp > now
+        ):
+            return 0.0
+    age_days = max((now - timestamp).total_seconds() / 86400.0, 0.0)
     if hint.target_age_days is not None:
         tolerance = max(1.0, float(hint.tolerance_days))
         distance = abs(age_days - float(hint.target_age_days))
@@ -544,6 +569,7 @@ class _TemporalQueryHint:
     target_age_days: float | None = None
     tolerance_days: float = 0.0
     within_age_days: float | None = None
+    report_time: bool = False
 
 
 RetrievalProfile = Literal["episode_heavy", "preference_relational", "procedural", "factual", "mixed"]
@@ -552,10 +578,13 @@ RetrievalProfile = Literal["episode_heavy", "preference_relational", "procedural
 class MemoryRetriever:
     """Multi-channel retrieval fusion over AtomStore with bounded budgets."""
 
-    def __init__(self, store: AtomStore, *, config: NumquamOblitaConfig | None = None) -> None:
+    def __init__(self, store: AtomStore, *, config: NumquamOblitaConfig | None = None, source_reference_companion=None) -> None:
         self.store = store
         self.config = config or default_config()
         self._cache: _RetrieverCache | None = None
+        self.precap = (Selector(companion=source_reference_companion)
+                       if source_reference_companion is not None else Selector.environment())
+        self._dense_vectors: dict = {}
         self._ann_sidecar: AnnSidecar | None = None
 
     def prewarm(self, *, continuity_store: "ContinuityStore | None" = None) -> None:
@@ -568,6 +597,7 @@ class MemoryRetriever:
         *,
         continuity_store: "ContinuityStore | None" = None,
         now: datetime | None = None,
+        protected_route: bool = False,
     ) -> RetrievalResult:
         query_text = str(query or "").strip()
         if not query_text:
@@ -589,6 +619,7 @@ class MemoryRetriever:
         query_ngrams = _char_ngrams(retrieval_query_text)
         time_intent = self._has_time_intent(query_text, query_tokens)
         relative_time_hint = _relative_time_hint(query_text) if time_intent else None
+        report_time = relative_time_hint is not None and relative_time_hint.report_time
         aggregate_intent = self._is_aggregate_query(query_text, query_tokens)
         speaker_intent = self._speaker_role_intent(query_text, query_tokens)
         name_tokens = self._name_hint_tokens(query_text)
@@ -614,10 +645,13 @@ class MemoryRetriever:
         focus_scores = self._focus_alignment_scores(focus_tokens, scored_atoms)
         temporal_scores: dict[str, float] = {}
         for item in scored_atoms:
-            temporal_score = _temporal_relevance(item.atom, as_of)
             relative_score = _relative_time_alignment(item.atom, as_of, relative_time_hint)
-            if relative_score > 0.0:
-                temporal_score = max(temporal_score * 0.40, relative_score)
+            if report_time:
+                temporal_score = relative_score
+            else:
+                temporal_score = _temporal_relevance(item.atom, as_of)
+                if relative_score > 0.0:
+                    temporal_score = max(temporal_score * 0.40, relative_score)
             temporal_scores[item.atom.atom_id] = _clamp01(temporal_score)
 
         lexical_admitted = {atom_id: score for atom_id, score in lexical_scores.items() if score >= 0.05}
@@ -681,6 +715,29 @@ class MemoryRetriever:
         if not candidate_ids:
             # Failsafe: keep retrieval live even when routing/selectors are too strict.
             candidate_ids = [item.atom.atom_id for item in scored_atoms[: self.config.retrieval.rerank_limit]]
+        dense_ids = []
+        if not quoted_phrases and not report_time and not cache.conflict_map:
+            dense_ids = dense_ranks(query_text, cache, self._dense_vectors, self._profile_candidate_cap(profile),
+                                    self._stable_atom_tiebreak)
+            candidate_ids = fuse_ranks(candidate_ids, dense_ids, self.config.retrieval.rrf.rank_constant)
+        nominations = []
+        if self.precap:
+            protected = (protected_route or report_time or bool(quoted_phrases) or bool(cache.conflict_map)
+                         or is_raw_context_query(query_text, profile_used=profile)
+                         or any(item.atom.status is AtomStatus.CONFLICTED for item in cache.prepared))
+            nominations = self.precap.nominate(query_text, as_of, cache, self.store, protected)
+            if (self.precap.companion is not None
+                    and cache.token != self._cache_token(continuity_store=continuity_store)):
+                # A synchronous callback may observe a concurrent withdrawal.
+                # Reuse this operation's exact clock and current native state.
+                self.precap.trace['store_changed'] = True
+                fallback = MemoryRetriever(self.store, config=self.config)
+                fallback.precap = None
+                return fallback.retrieve(query_text, continuity_store=continuity_store,
+                                         now=as_of, protected_route=protected_route)
+            if nominations:
+                budget = len(candidate_ids)
+                candidate_ids = list(dict.fromkeys(nominations + candidate_ids))[:budget]
         candidate_ids = self._guarded_candidate_ids(
             candidate_ids,
             profile=profile,
@@ -797,6 +854,26 @@ class MemoryRetriever:
                     )
                 scored = rescored
         scored.sort(key=lambda item: (-item.score, self._stable_atom_tiebreak(item.atom, item.atom.atom_id)))
+        if dense_ids:
+            by_id = {item.atom.atom_id: item for item in scored}
+            ranked = fuse_ranks(list(by_id), [atom_id for atom_id in dense_ids if atom_id in by_id],
+                                self.config.retrieval.rrf.rank_constant)
+            scored = [by_id[atom_id] for atom_id in ranked]
+        if report_time:
+            # Report time constrains which relevant evidence answers the question.
+            # Keep the normal relevance rank as the fallback when timing is unsupported.
+            scored.sort(
+                key=lambda item: (
+                    item.temporal * item.score
+                    if max(item.lexical, item.semantic, item.excerpt, focus_scores.get(item.atom.atom_id, 0.0))
+                    >= signal_threshold
+                    else 0.0
+                ),
+                reverse=True,
+            )
+        if nominations:
+            priority = {aid: pos for pos, aid in enumerate(nominations)}
+            scored.sort(key=lambda item: priority.get(item.atom.atom_id, len(priority)))
         ranked_atom_ids = [item.atom.atom_id for item in scored]
         build_result = self._build_memory_pack(
             scored,
@@ -1691,6 +1768,7 @@ class MemoryRetriever:
         if cache_token is not None and self._cache is not None and self._cache.token == cache_token:
             return self._cache
 
+        self._dense_vectors.clear()
         atoms = [atom for atom in self.store.list_atoms() if atom.status is not AtomStatus.TOMBSTONED]
         prepared: list[_PreparedAtom] = []
         for atom in atoms:
@@ -1828,6 +1906,7 @@ class MemoryRetriever:
                     after=neighbor_turns,
                     max_turns=max_turns,
                     max_chars=max_chars,
+                    literal_source=True,
                 )
                 if not turns:
                     continue

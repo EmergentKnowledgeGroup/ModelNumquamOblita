@@ -64,6 +64,14 @@ class NormalizedTurn:
     quote_text: Optional[str] = None
     sequence_index: Optional[int] = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    original_text: Optional[str] = None
+
+    @property
+    def source_text(self) -> str:
+        """Text addressed by source offsets, with the historical fallback for constructed turns."""
+        if self.original_text is not None:
+            return self.original_text
+        return self.quote_text if self.quote_text is not None else self.text
 
     def __post_init__(self) -> None:
         """Validate normalized turn fields."""

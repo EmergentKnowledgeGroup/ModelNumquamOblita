@@ -7,6 +7,7 @@ from typing import Iterable, Mapping
 from ..config import GateThresholds
 from ..contracts import CandidateAtom, WriteAction, WriteDecision
 from .prefilter import (
+    SalienceFeatures,
     candidate_signature,
     clamp01,
     extract_salience_features,
@@ -50,6 +51,18 @@ class StageAWriteGate:
     thresholds: GateThresholds = field(default_factory=GateThresholds)
     decision_log: list[StageADecisionRecord] = field(default_factory=list)
 
+    def qualifies_as_explicit_self_fact(
+        self, candidate: CandidateAtom, features: SalienceFeatures | None = None,
+    ) -> bool:
+        if "user" not in candidate.entities or "?" in candidate.canonical_text:
+            return False
+        features = features or extract_salience_features(candidate)
+        return (
+            features.self_fact_relevance >= self.thresholds.min_self_fact_relevance
+            and features.specificity >= self.thresholds.min_self_fact_specificity
+            and candidate.salience >= self.thresholds.min_salience
+        )
+
     def evaluate(
         self,
         candidate: CandidateAtom,
@@ -82,6 +95,26 @@ class StageAWriteGate:
         elif features.callback_hit and trust >= self.thresholds.min_trust:
             action = WriteAction.ADD
             reason = "A_CALLBACK_RESCUE"
+        elif (
+            "assistant" in candidate.entities
+            and features.recommendation_relevance >= self.thresholds.min_recommendation_relevance
+            and features.specificity >= self.thresholds.min_answer_specificity
+            and candidate.salience >= self.thresholds.min_salience
+        ):
+            action = WriteAction.ADD
+            reason = "A_EXPLICIT_ANSWER_ADD"
+        elif (
+            "assistant" in candidate.entities
+            and "?" not in candidate.canonical_text
+            and features.assistant_detail_relevance >= self.thresholds.min_assistant_detail_relevance
+            and features.specificity >= self.thresholds.min_answer_specificity
+            and candidate.salience >= self.thresholds.min_salience
+        ):
+            action = WriteAction.ADD
+            reason = "A_ASSISTANT_DETAIL_ADD"
+        elif self.qualifies_as_explicit_self_fact(candidate, features):
+            action = WriteAction.ADD
+            reason = "A_EXPLICIT_SELF_FACT_ADD"
         elif score >= self.thresholds.stage_a_add_floor and candidate.salience >= self.thresholds.min_salience:
             action = WriteAction.ADD
             reason = "A_HIGH_VALUE_ADD"
@@ -119,6 +152,9 @@ class StageAWriteGate:
                     "trust": trust,
                     "emotional_intensity": features.emotional_intensity,
                     "identity_relevance": features.identity_relevance,
+                    "recommendation_relevance": features.recommendation_relevance,
+                    "assistant_detail_relevance": features.assistant_detail_relevance,
+                    "self_fact_relevance": features.self_fact_relevance,
                     "specificity": features.specificity,
                     "recurrence": features.recurrence,
                 },

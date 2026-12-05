@@ -69,21 +69,29 @@ def _canonicalize_quote_text(value: Any) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _message_quote_text(message: dict[str, Any]) -> str:
+def _message_quote_parts(message: dict[str, Any]) -> list[str]:
     content = message.get("content")
     if isinstance(content, dict):
         parts = content.get("parts")
         if isinstance(parts, list):
-            chunks = [_canonicalize_quote_text(part) for part in parts if part is not None]
+            chunks = [str(part or "") for part in parts if part is not None]
             if chunks:
-                return "\n".join(chunks)
+                return chunks
         if "text" in content:
-            return _canonicalize_quote_text(content.get("text"))
+            return [str(content.get("text") or "")]
     if isinstance(content, str):
-        return _canonicalize_quote_text(content)
-    if "text" in message:
-        return _canonicalize_quote_text(message.get("text"))
-    return ""
+        return [content]
+    return [str(message.get("text") or "")]
+
+
+def _message_quotes(message: dict[str, Any], fallback: str) -> tuple[str, Optional[str]]:
+    parts = _message_quote_parts(message)
+    original = "\n".join(parts) or fallback
+    if "\r" not in original:
+        return original, None
+    # Normalize each decoded part before adding the public quote's LF separator.
+    quote = "\n".join(_canonicalize_quote_text(part) for part in parts)
+    return quote, original
 
 
 def _message_text(message: dict[str, Any]) -> str:
@@ -193,13 +201,15 @@ class ConversationIngestor:
                 if not text:
                     yield None, "empty_text"
                     continue
+                quote_text, original_text = _message_quotes(message, text)
                 turn = NormalizedTurn(
                     source_id=conversation_id or "conversation",
                     conversation_id=conversation_id,
                     message_id=str(message.get("id") or node.get("id") or "") or None,
                     role=role,
                     text=text,
-                    quote_text=_message_quote_text(message) or text,
+                    quote_text=quote_text,
+                    original_text=original_text,
                     sequence_index=index,
                     timestamp=_first_valid_timestamp(
                         message.get("create_time"),
@@ -230,13 +240,15 @@ class ConversationIngestor:
                 if not text:
                     yield None, "empty_text"
                     continue
+                quote_text, original_text = _message_quotes(message, text)
                 turn = NormalizedTurn(
                     source_id=conversation_id or "conversation",
                     conversation_id=conversation_id,
                     message_id=str(message.get("id") or index),
                     role=role,
                     text=text,
-                    quote_text=_message_quote_text(message) or text,
+                    quote_text=quote_text,
+                    original_text=original_text,
                     sequence_index=index,
                     timestamp=_first_valid_timestamp(
                         message.get("time_iso"),

@@ -7,6 +7,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from sys import maxsize
 from typing import Any
 from uuid import uuid4
 
@@ -23,7 +24,7 @@ from ..write_gate import (
     signature_from_fields,
     source_ref_signature,
 )
-from ..contracts import CandidateAtom, WriteAction
+from ..contracts import CandidateAtom, NormalizedTurn, WriteAction
 from .extractor import DeterministicCandidateExtractor
 from .parser import ConversationIngestor
 
@@ -31,6 +32,9 @@ from .parser import ConversationIngestor
 @dataclass(slots=True)
 class ImportCounters:
     conversations_seen: int = 0
+    conversations_imported: int = 0
+    conversations_rejected_content_safety: int = 0
+    rejected_conversation_ordinals: list[int] = field(default_factory=list)
     messages_seen: int = 0
     turns_emitted: int = 0
     candidates_extracted: int = 0
@@ -53,6 +57,7 @@ class ImportReport:
     store_path: str | None = None
     error_code: str | None = None
     error_message: str | None = None
+    partial_import: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -61,11 +66,15 @@ class ImportReport:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "ok": self.ok,
+            "partial_import": self.partial_import,
             "store_path": self.store_path,
             "error_code": self.error_code,
             "error_message": self.error_message,
             "counters": {
                 "conversations_seen": self.counters.conversations_seen,
+                "conversations_imported": self.counters.conversations_imported,
+                "conversations_rejected_content_safety": self.counters.conversations_rejected_content_safety,
+                "rejected_conversation_ordinals": list(self.counters.rejected_conversation_ordinals),
                 "messages_seen": self.counters.messages_seen,
                 "turns_emitted": self.counters.turns_emitted,
                 "candidates_extracted": self.counters.candidates_extracted,
@@ -92,23 +101,42 @@ class ImportOrchestrator:
         config: NumquamOblitaConfig | None = None,
     ) -> None:
         self.ingestor = ingestor or ConversationIngestor()
-        self.extractor = extractor or DeterministicCandidateExtractor()
         self.stage_a = stage_a or StageAWriteGate()
+        self.extractor = extractor or DeterministicCandidateExtractor(
+            explicit_user_fact=getattr(self.stage_a, "qualifies_as_explicit_self_fact", None),
+        )
         self.stage_b = stage_b or StageBWriteGate(adapter=DeterministicJudgmentAdapter())
         self.config = config or default_config()
 
-    def run(self, *, input_path: str | Path, store: SqliteAtomStore, review_queue: MutationReviewQueue) -> ImportReport:
+    def run(
+        self,
+        *,
+        input_path: str | Path,
+        store: SqliteAtomStore,
+        review_queue: MutationReviewQueue,
+        skip_unsafe_conversations: bool = False,
+    ) -> ImportReport:
         started = datetime.now(timezone.utc)
         counters = ImportCounters()
-        refs_index, atom_index = self._seed_indexes(store)
+        refs_index, atom_index, existing_spans = self._seed_indexes(store)
 
         try:
             with store.write_batch():
-                for conversation in self.ingestor.iter_export_conversations(input_path):
+                for ordinal, conversation in enumerate(self.ingestor.iter_export_conversations(input_path), start=1):
                     # Reject unsafe source material before normalization, hashing,
                     # raw-context recording, candidate extraction, or any other
                     # durable write.
-                    assert_safe_content(conversation)
+                    try:
+                        assert_safe_content(conversation)
+                    except SecretDetectedError:
+                        if not skip_unsafe_conversations:
+                            raise
+                        # Only the ordinal is safe to retain: IDs, messages and
+                        # hashes from a rejected conversation never enter the
+                        # normalizer, extractor, indexes, store or report.
+                        counters.conversations_rejected_content_safety += 1
+                        counters.rejected_conversation_ordinals.append(ordinal)
+                        continue
                     counters.conversations_seen += 1
                     for maybe_turn, maybe_reason in self.ingestor.iter_turns_from_conversation(conversation):
                         counters.messages_seen += 1
@@ -117,6 +145,9 @@ class ImportOrchestrator:
                             continue
                         counters.turns_emitted += 1
 
+                        if existing_spans and "\r" in maybe_turn.source_text:
+                            key = (maybe_turn.source_id, maybe_turn.message_id)
+                            self._check_source_offsets(store, maybe_turn, existing_spans.get(key, []))
                         if bool(self.config.retrieval.raw_context_sidecar.write_enabled):
                             store.record_raw_turn(maybe_turn)
 
@@ -169,6 +200,13 @@ class ImportOrchestrator:
 
                             self._inc(counters.rejected_reasons, decision_b.reason_code)
 
+                    counters.conversations_imported += 1
+
+                # An all-rejected archive is a failed import, so an existing
+                # target is never replaced by a successful-looking empty run.
+                if counters.conversations_rejected_content_safety and not counters.conversations_imported:
+                    raise SecretDetectedError()
+
             return ImportReport(
                 input_path=str(input_path),
                 run_id=f"import_{uuid4().hex[:10]}",
@@ -176,6 +214,7 @@ class ImportOrchestrator:
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 ok=True,
                 counters=counters,
+                partial_import=bool(counters.conversations_rejected_content_safety),
             )
         except Exception as exc:
             is_content_safety_rejection = isinstance(exc, SecretDetectedError)
@@ -190,7 +229,41 @@ class ImportOrchestrator:
                 error_message=SecretDetectedError.code if is_content_safety_rejection else str(exc),
             )
 
-    def _seed_indexes(self, store: SqliteAtomStore) -> tuple[dict[str, set[str]], dict[str, str]]:
+    @staticmethod
+    def _check_source_offsets(
+        store: SqliteAtomStore, turn: NormalizedTurn, spans: list[tuple[int, int, str]]
+    ) -> None:
+        """Reject replays that would move citations written against normalized newlines."""
+        if not spans:
+            return
+        original = turn.source_text
+        normalized = original.replace("\r\n", "\n").replace("\r", "\n")
+        previous = store.fetch_raw_context_slice(
+            turn.source_id, message_id=turn.message_id, sequence_index=turn.sequence_index,
+            before=0, after=0, max_turns=1, max_chars=maxsize, literal_source=True,
+        )
+        if previous and previous[0].quote_text != normalized:
+            return
+        for start, end, canonical in spans:
+            old = normalized[start:end]
+            new = original[start:end]
+            if old == new:
+                continue
+            # Without a sidecar, the old atom itself can confirm the legacy
+            # coordinates. Public v0.3.0 collapsed whitespace in its full turns.
+            if not previous:
+                words = canonical.split()
+                if old.split() != words or new.replace("\r\n", "\n").replace("\r", "\n") == canonical:
+                    continue
+            raise ValueError(
+                "Existing citations use normalized newline offsets. "
+                "Import the original archive into a fresh store to preserve exact source offsets."
+            )
+
+    def _seed_indexes(self, store: SqliteAtomStore) -> tuple[
+        dict[str, set[str]], dict[str, str], dict[tuple[str, str | None], list[tuple[int, int, str]]]
+    ]:
+        existing_spans: dict[tuple[str, str | None], list[tuple[int, int, str]]] = {}
         refs_index: dict[str, set[str]] = {}
         atom_index: dict[str, str] = {}
         for atom in store.list_atoms():
@@ -202,7 +275,12 @@ class ImportOrchestrator:
             )
             refs_index.setdefault(signature, set()).update(source_ref_signature(ref) for ref in atom.source_refs)
             atom_index[signature] = atom.atom_id
-        return refs_index, atom_index
+            for ref in atom.source_refs:
+                if ref.span_start is not None and ref.span_end is not None:
+                    existing_spans.setdefault((ref.source_id, ref.message_id), []).append(
+                        (ref.span_start, ref.span_end, atom.canonical_text)
+                    )
+        return refs_index, atom_index, existing_spans
 
     def _stage_b_context(self, candidate: CandidateAtom, signature: str, atom_index: dict[str, str]) -> StageBContext:
         features = extract_salience_features(candidate)
@@ -226,8 +304,14 @@ def run_sqlite_import_job(
     orchestrator: ImportOrchestrator | None = None,
     retention_days: int = 30,
     config: NumquamOblitaConfig | None = None,
+    skip_unsafe_conversations: bool = False,
 ) -> ImportReport:
-    """Run import against a shadow sqlite store then atomically swap on success."""
+    """Import atomically; optionally omit whole unsafe source conversations.
+
+    The default remains archive-wide rejection. The opt-in reports safe loss
+    counts/ordinals and never redacts or rewrites accepted source material.
+    Existing stored history is copied as-is, not reprocessed or scrubbed.
+    """
 
     target = Path(sqlite_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -240,7 +324,8 @@ def run_sqlite_import_job(
     runner = orchestrator or ImportOrchestrator(config=config)
 
     try:
-        report = runner.run(input_path=input_path, store=store, review_queue=queue)
+        run_options = {"skip_unsafe_conversations": True} if skip_unsafe_conversations else {}
+        report = runner.run(input_path=input_path, store=store, review_queue=queue, **run_options)
     finally:
         store.close()
 
@@ -290,6 +375,7 @@ def write_import_report(report: ImportReport, *, json_path: str | Path, md_path:
         f"- input: `{report.input_path}`",
         f"- run_id: `{report.run_id}`",
         f"- ok: `{report.ok}`",
+        f"- partial_import: `{report.partial_import}`",
         f"- started_at: `{report.started_at}`",
         f"- finished_at: `{report.finished_at}`",
     ]
@@ -306,6 +392,9 @@ def write_import_report(report: ImportReport, *, json_path: str | Path, md_path:
             "",
             "## Counters",
             f"- conversations_seen: {counters.conversations_seen}",
+            f"- conversations_imported: {counters.conversations_imported}",
+            f"- conversations_rejected_content_safety: {counters.conversations_rejected_content_safety}",
+            f"- rejected_conversation_ordinals: {counters.rejected_conversation_ordinals}",
             f"- messages_seen: {counters.messages_seen}",
             f"- turns_emitted: {counters.turns_emitted}",
             f"- candidates_extracted: {counters.candidates_extracted}",

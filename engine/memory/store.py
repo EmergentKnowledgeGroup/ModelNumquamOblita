@@ -304,7 +304,7 @@ class AtomStore:
             message_id=message_id,
             sequence_index=sequence_index,
             role=str(turn.role or "").strip().lower(),
-            quote_text=str(turn.quote_text if turn.quote_text is not None else turn.text),
+            quote_text=turn.source_text,
             timestamp=turn.timestamp,
         )
         rows = self._raw_turns_by_source[source_id]
@@ -331,6 +331,7 @@ class AtomStore:
         after: int = 1,
         max_turns: int = 3,
         max_chars: int = 1200,
+        literal_source: bool = False,
     ) -> list[RawContextTurn]:
         """Return bounded neighboring raw turns for the requested source/message."""
 
@@ -359,6 +360,8 @@ class AtomStore:
         budget = max(1, int(max_chars))
         for row in window:
             text = str(row.quote_text or "")
+            if not literal_source:
+                text = text.replace("\r\n", "\n").replace("\r", "\n")
             remaining = budget - chars_used
             if remaining <= 0:
                 break

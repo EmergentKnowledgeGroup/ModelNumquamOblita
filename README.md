@@ -69,6 +69,10 @@ It can start from raw files and folders, or from an existing MNO store.
 - **Local integrations are practical:** use the desktop shell, HTTP runtime, MCP server, or `integration-v1` contract.
 - **Headless setup has a real review handoff:** `mno-curate` opens one local Headless Curation Room (HCR) when an agent reaches the pre-activation curation wall.
 
+## Source recall (v0.4.0)
+
+MNO can keep relevant original conversations in the retrieval candidate set before it narrows the list. Its optional selector nominates exact source passages and resolves them against the current store. Review decisions and citations remain under local control. [Source recall and upgrade notes](docs/RELEASE_NOTES_v0.4.0.md)
+
 ## Lean memory improvements (v0.3.0)
 
 The context packet now keeps its verification verdict through the host's context budget. A retrieval match establishes source support; an optional `answer_claims` array checks proposed statements against eligible canonical memory wording. Unverified statements produce `ABSTAIN` while related canonical excerpts remain available for inspection. This deterministic check does not infer paraphrases or certify that a source is universally true.
@@ -133,20 +137,15 @@ More diagrams:
 
 ## 📊 Benchmark Snapshot
 
-MNO's benchmark story is about evidence, not bragging rights.
+On all 500 LongMemEval-S questions, Haiku with MNO answered **449 and 447 correctly** on two readings. The published HARNESS result is **399**, and raw Haiku scored **355**. The two MNO readings share one source selection. The measured setup uses an optional local encoder and a Haiku source selector. The everyday local runtime sends data to a provider only if the caller supplies a provider-backed callback.
 
-The useful question is: when the system remembers something, can it recover the source material that supports that memory?
+| Benchmark | Measure | MNO |
+| --- | --- | --- |
+| LongMemEval-S | GPT-4o judged answer accuracy | 89.8% and 89.4% |
+| LongMemEval-S | Every required conversation in the first 5 / first 10 | 481/500 (96.2%) / 490/500 (98.0%) |
+| LoCoMo, 1,982 eligible questions | Top-1 / top-5 / top-10 source recall | 59.69% / 85.82% / 93.39% |
 
-| Dataset | Public aggregate |
-| --- | --- |
-| LongMemEval-S retrieval/source support | R@5 `0.9660`, R@10 `0.9760`, gold source in store `1.0000` |
-| LoCoMo retrieval/source support | Eligible R@1 `0.6075`, R@5 `0.8491`, R@10 `0.9258`, MRR `0.7157` |
-
-These are retrieval and source-support scores, not final answer F1. They show that MNO can usually recover the right evidence before an assistant speaks. Less "trust me", more "here is what I found."
-
-Read the benchmark notes and public-safe aggregate summaries here:
-
-- [Benchmarks](docs/BENCHMARKS.md)
+See [benchmark methods, costs and tradeoffs](docs/BENCHMARKS.md) and [the published HARNESS comparison](https://github.com/kenoodl/harness-benchmark/tree/4d8d35c0c22306a8b73b0300529599bf1416ebdf).
 
 ## 🧩 What It Does
 

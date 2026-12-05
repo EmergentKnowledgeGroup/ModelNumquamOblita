@@ -4,7 +4,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -119,7 +119,7 @@ class ImportOrchestrator:
         counters = ImportCounters()
         refs_index, atom_index, existing_spans = self._seed_indexes(store)
         write_raw_context = self.config.retrieval.raw_context_sidecar.write_enabled
-        batch_spans: dict[tuple[str, str | None, int], list[tuple[int, int, str]]] = {}
+        batch_spans: dict[tuple[str, str | None, int | None], list[tuple[int, int, str]]] = {}
         imported_conversations = 0
 
         try:
@@ -150,8 +150,9 @@ class ImportOrchestrator:
 
                         if write_raw_context:
                             source_key = (maybe_turn.source_id.strip(), (maybe_turn.message_id or "").strip() or None)
-                            raw_key = (*source_key, maybe_turn.sequence_index or 0)
-                            spans = existing_spans.get(source_key, []) + batch_spans.get(raw_key, [])
+                            # Named citations follow the message when its sequence changes.
+                            citation_key = (*source_key, None if source_key[1] else (maybe_turn.sequence_index or 0))
+                            spans = existing_spans.get(source_key, []) + batch_spans.get(citation_key, [])
                             if spans:
                                 self._check_source_offsets(store, maybe_turn, spans)
                             store.record_raw_turn(maybe_turn)
@@ -167,7 +168,10 @@ class ImportOrchestrator:
                         for candidate in candidates:
                             counters.candidates_extracted += 1
                             signature = candidate_signature(candidate)
-                            decision_a = self.stage_a.evaluate(candidate, known_signature_index=refs_index)
+                            gate_candidate = candidate
+                            if candidate is candidates[0] and existing_spans:
+                                gate_candidate = self._match_legacy_full_turn(candidate, existing_spans, refs_index)
+                            decision_a = self.stage_a.evaluate(gate_candidate, known_signature_index=refs_index)
                             self._inc(counters.stage_a_reasons, decision_a.reason_code)
                             if decision_a.action is WriteAction.IGNORE:
                                 self._inc(counters.rejected_reasons, decision_a.reason_code)
@@ -182,7 +186,7 @@ class ImportOrchestrator:
                                 if write_raw_context:
                                     for ref in candidate.source_refs:
                                         if ref.span_start is not None and ref.span_end is not None:
-                                            batch_spans.setdefault(raw_key, []).append(
+                                            batch_spans.setdefault(citation_key, []).append(
                                                 (ref.span_start, ref.span_end, candidate.canonical_text)
                                             )
                                 counters.persisted_add_or_update += 1
@@ -246,31 +250,41 @@ class ImportOrchestrator:
     def _check_source_offsets(
         store: SqliteAtomStore, turn: NormalizedTurn, spans: list[tuple[int, int, str]]
     ) -> None:
-        """Preserve the passage under existing citation coordinates on a raw upsert."""
+        """Preserve the passage that retained citations address on a raw upsert."""
         original = turn.source_text
-        normalized = turn.quote_text if turn.quote_text is not None else turn.text
-        previous = store.fetch_literal_turn(
-            turn.source_id.strip(), (turn.message_id or "").strip() or None,
-            sequence_index=turn.sequence_index or 0,
-        )
-        stored_text = previous.quote_text if previous is not None else normalized
-        if stored_text == original:
+        source_id = turn.source_id.strip()
+        message_id = (turn.message_id or "").strip() or None
+        sequence = turn.sequence_index or 0
+        previous = store.fetch_literal_turn(source_id, message_id, sequence_index=None if message_id else sequence)
+        stored_quotes = []
+        if previous is not None:
+            stored_quotes.append(previous.quote_text)
+            if previous.sequence_index != sequence:
+                # This upsert may also replace a different physical row.
+                target = store.fetch_literal_turn(source_id, message_id, sequence_index=sequence)
+                if target is not None:
+                    stored_quotes.append(target.quote_text)
+        if stored_quotes and all(text == original for text in stored_quotes):
             return
-        legacy_full_turn = _normalize_text(turn.text) if not previous else None
         for start, end, canonical in spans:
-            old = stored_text[start:end]
             new = original[start:end]
-            if len(old) == len(new) and _canonicalize_quote_text(old) == _canonicalize_quote_text(new):
-                continue
-            # Without raw context, v0.3.0's collapsed full-turn atom and its
-            # canonical-length offset identify the old coordinates.
-            if not previous:
-                matches_legacy_full_turn = (
-                    start == 0 and end == len(canonical) and canonical == legacy_full_turn
-                )
-                if not matches_legacy_full_turn and old.split() != canonical.split():
+            normalized = _canonicalize_quote_text(new)
+            if stored_quotes:
+                old_passages = (text[start:end] for text in stored_quotes)
+                if all(
+                    len(old) == len(new) and _canonicalize_quote_text(old) == normalized
+                    for old in old_passages
+                ):
                     continue
-                if _canonicalize_quote_text(new) == canonical:
+            elif end <= len(original):
+                if normalized == canonical:
+                    continue
+                # v0.3 folded whitespace in the full-turn atom. Its complete
+                # wording must still fit at the original coordinates.
+                if (
+                    start == 0 and end == len(canonical)
+                    and _normalize_text(turn.text) == canonical and _normalize_text(new) == canonical
+                ):
                     continue
             raise ValueError(
                 "Repeated source record would change a cited passage at existing literal or normalized newline offsets. "
@@ -298,6 +312,25 @@ class ImportOrchestrator:
                         (ref.span_start, ref.span_end, atom.canonical_text)
                     )
         return refs_index, atom_index, existing_spans
+
+    @staticmethod
+    def _match_legacy_full_turn(
+        candidate: CandidateAtom, existing_spans: dict[tuple[str, str | None], list[tuple[int, int, str]]],
+        refs_index: dict[str, set[str]],
+    ) -> CandidateAtom:
+        """Use the v0.3.0 identity for Stage A only when its original citation exists."""
+        if len(candidate.source_refs) != 1:
+            return candidate
+        ref = candidate.source_refs[0]
+        spans = existing_spans.get((ref.source_id.strip(), (ref.message_id or "").strip() or None))
+        if not spans:
+            return candidate
+        legacy_text = _normalize_text(candidate.canonical_text)
+        if legacy_text == candidate.canonical_text or (0, len(legacy_text), legacy_text) not in spans:
+            return candidate
+        old_ref = replace(ref, span_start=0, span_end=len(legacy_text))
+        old = replace(candidate, canonical_text=legacy_text, source_refs=[old_ref])
+        return old if source_ref_signature(old_ref) in refs_index.get(candidate_signature(old), ()) else candidate
 
     def _stage_b_context(self, candidate: CandidateAtom, signature: str, atom_index: dict[str, str]) -> StageBContext:
         features = extract_salience_features(candidate)

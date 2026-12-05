@@ -282,7 +282,7 @@ class Selector:
 
             first = []
             for i, group in enumerate(packets):
-                if i and self.companion is not None and not packet_current(group, store, owners):
+                if self.companion is not None and not packet_current(group, store, owners):
                     trace["status"] = "first_fallback"
                     return {}
                 first.append(ask("first", group, i))

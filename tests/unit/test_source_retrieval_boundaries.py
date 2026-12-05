@@ -206,6 +206,26 @@ def test_protected_reentrant_retrieval_preserves_outer_receipts():
     assert [item["status"] for item in trace["packets"]] == ["valid"]
 
 
+def test_first_callback_rechecks_passages_after_packet_assembly(monkeypatch, tmp_path):
+    with closing(SqliteAtomStore(tmp_path / "first.sqlite")) as store:
+        atom = add_passage(store, "practice", "m", "I left my music stand by the door.")
+        assemble = source_reference_selector.partition
+
+        def assemble_then_withdraw(*args):
+            packets = assemble(*args)
+            store.tombstone_atom(atom.atom_id, reason="withdrawn")
+            return packets
+
+        monkeypatch.setattr(source_reference_selector, "partition", assemble_then_withdraw)
+        calls = []
+        def companion(envelope):
+            calls.append(envelope)
+            return {"picks": []}
+        retriever = MemoryRetriever(store, source_reference_companion=companion)
+        retriever.retrieve(QUESTION, now=CLOCK)
+        assert calls == []
+
+
 @pytest.mark.parametrize("change", ["tombstone", "replace_literal"])
 def test_companion_does_not_receive_a_withdrawn_upcoming_packet(monkeypatch, tmp_path, change):
     monkeypatch.setattr(source_reference_selector, "LIMIT_BYTES", 4500)

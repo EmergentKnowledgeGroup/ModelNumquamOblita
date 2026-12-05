@@ -138,6 +138,13 @@ class RawContextTurn:
             raise ValueError("quote_text is required")
 
 
+def _public_quote_override(turn: NormalizedTurn, literal_quote: str) -> str | None:
+    # The parser normalizes each part before joining for the public quote.
+    # The final literal string cannot distinguish a part boundary from CRLF.
+    public_quote = str(turn.quote_text if turn.quote_text is not None else turn.text)
+    return public_quote if public_quote != literal_quote else None
+
+
 @dataclass(slots=True)
 class RecognitionRecord:
     """Persistent recognition signal captured after retrieval/writeback."""
@@ -188,6 +195,7 @@ class AtomStore:
         self._conflicts: dict[str, set[str]] = defaultdict(set)
         self._shared_language: dict[str, dict[str, Any]] = {}
         self._raw_turns_by_source: dict[str, list[RawContextTurn]] = defaultdict(list)
+        self._public_raw_quotes: dict[tuple[str, str | None, int], str] = {}
         self._recognition_events: list[RecognitionRecord] = []
         self._cache_scope_id = f"atom-store:{uuid4().hex}"
         self.ledger = ProvenanceLedger()
@@ -309,15 +317,17 @@ class AtomStore:
         )
         rows = self._raw_turns_by_source[source_id]
         for idx, existing in enumerate(rows):
-            if existing.message_id and record.message_id and existing.message_id == record.message_id:
+            if existing.message_id == message_id and (
+                message_id is not None or existing.sequence_index == sequence_index
+            ):
                 rows[idx] = record
-                rows.sort(key=lambda item: item.sequence_index)
-                return record
-            if existing.sequence_index == record.sequence_index and existing.message_id == record.message_id:
-                rows[idx] = record
-                rows.sort(key=lambda item: item.sequence_index)
-                return record
-        rows.append(record)
+                self._public_raw_quotes.pop((source_id, message_id, existing.sequence_index), None)
+                break
+        else:
+            rows.append(record)
+        public_quote = _public_quote_override(turn, record.quote_text)
+        if public_quote is not None:
+            self._public_raw_quotes[(source_id, message_id, sequence_index)] = public_quote
         rows.sort(key=lambda item: item.sequence_index)
         return record
 
@@ -361,7 +371,7 @@ class AtomStore:
         for row in window:
             text = str(row.quote_text or "")
             if not literal_source:
-                text = text.replace("\r\n", "\n").replace("\r", "\n")
+                text = self._public_raw_quotes.get((row.source_id, row.message_id, row.sequence_index), text)
             remaining = budget - chars_used
             if remaining <= 0:
                 break

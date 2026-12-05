@@ -22,6 +22,7 @@ from .store import (
     ProvenanceEvent,
     RawContextTurn,
     RecognitionRecord,
+    _public_quote_override,
     half_life_days_for_atom_type,
 )
 
@@ -930,6 +931,11 @@ class SqliteAtomStore:
             rows = self._conn.execute("SELECT * FROM atoms ORDER BY updated_at ASC").fetchall()
         return [self._row_to_atom(row) for row in rows]
 
+    def _has_public_raw_quotes(self) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raw_context_public_quotes'"
+        ).fetchone() is not None
+
     def record_raw_turn(self, turn: NormalizedTurn) -> RawContextTurn:
         source_id = str(turn.source_id or "").strip()
         message_id = str(turn.message_id or "").strip() or None
@@ -944,6 +950,7 @@ class SqliteAtomStore:
             quote_text=turn.source_text,
             timestamp=turn.timestamp,
         )
+        public_quote = _public_quote_override(turn, record.quote_text)
         with self._lock, self._write_scope():
             self._conn.execute(
                 """
@@ -969,7 +976,46 @@ class SqliteAtomStore:
                     record.timestamp.isoformat() if record.timestamp else None,
                 ),
             )
+            # The raw upsert starts a write transaction even outside a batch.
+            # Keep optional table creation and quote changes in that transaction.
+            has_public_quotes = self._has_public_raw_quotes()
+            if public_quote is not None:
+                if not has_public_quotes:
+                    self._conn.execute(
+                        """
+                        CREATE TABLE raw_context_public_quotes (
+                            turn_key TEXT PRIMARY KEY REFERENCES raw_context_turns(turn_key) ON DELETE CASCADE,
+                            quote_text TEXT NOT NULL
+                        )
+                        """
+                    )
+                self._conn.execute(
+                    """
+                    INSERT INTO raw_context_public_quotes (turn_key, quote_text) VALUES (?, ?)
+                    ON CONFLICT(turn_key) DO UPDATE SET quote_text = excluded.quote_text
+                    """,
+                    (turn_key, public_quote),
+                )
+            elif has_public_quotes:
+                self._conn.execute("DELETE FROM raw_context_public_quotes WHERE turn_key = ?", (turn_key,))
         return record
+
+    def _select_raw_context_rows(self, source_id: str, *, use_public_quotes: bool) -> list[sqlite3.Row]:
+        quote = "raw.quote_text"
+        public_quotes = ""
+        if use_public_quotes:
+            quote = "COALESCE(public.quote_text, raw.quote_text)"
+            public_quotes = "LEFT JOIN raw_context_public_quotes AS public ON public.turn_key = raw.turn_key"
+        return self._conn.execute(
+            f"""
+            SELECT raw.source_id, raw.conversation_id, raw.message_id, raw.sequence_index,
+                   raw.role, {quote} AS quote_text, raw.timestamp
+            FROM raw_context_turns AS raw {public_quotes}
+            WHERE raw.source_id = ?
+            ORDER BY raw.sequence_index ASC
+            """,
+            (source_id,),
+        ).fetchall()
 
     def fetch_raw_context_slice(
         self,
@@ -987,15 +1033,15 @@ class SqliteAtomStore:
         if not source_key:
             return []
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT source_id, conversation_id, message_id, sequence_index, role, quote_text, timestamp
-                FROM raw_context_turns
-                WHERE source_id = ?
-                ORDER BY sequence_index ASC
-                """,
-                (source_key,),
-            ).fetchall()
+            if literal_source:
+                rows = self._select_raw_context_rows(source_key, use_public_quotes=False)
+            else:
+                # Read the optional schema and the corresponding rows in one snapshot.
+                self._conn.execute("SAVEPOINT read_public_raw_quotes")
+                try:
+                    rows = self._select_raw_context_rows(source_key, use_public_quotes=self._has_public_raw_quotes())
+                finally:
+                    self._conn.execute("RELEASE read_public_raw_quotes")
         if not rows:
             return []
         turns = [
@@ -1032,8 +1078,6 @@ class SqliteAtomStore:
         budget = max(1, int(max_chars))
         for row in window:
             text = str(row.quote_text or "")
-            if not literal_source:
-                text = text.replace("\r\n", "\n").replace("\r", "\n")
             remaining = budget - chars_used
             if remaining <= 0:
                 break

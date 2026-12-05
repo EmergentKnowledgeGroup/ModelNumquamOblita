@@ -65,6 +65,70 @@ def test_v030_reimport_preserves_old_citation_with_space_normalized_atom(
     assert before == sha256(db.read_bytes()).hexdigest()
 
 
+@pytest.fixture
+def multipart_archive(tmp_path):
+    parts = [
+        "I prefer tea during long debug sessions.\r",
+        "and I trust this system with\r\n enough words to matter.",
+    ]
+    message = {
+        "id": "m", "author": {"role": "user"}, "create_time_iso": WHEN.isoformat(),
+        "content": {"parts": parts},
+    }
+    archive = tmp_path / "mapped.json"
+    archive.write_text(json.dumps([{
+        "id": "chat", "mapping": {"m": {"message": message}},
+    }]), encoding="utf-8")
+    return archive, "\n".join(parts)
+
+
+@pytest.mark.parametrize("with_raw", [True, False])
+def test_v030_multipart_reimport_keeps_old_citation_offsets(tmp_path, multipart_archive, with_raw):
+    archive, _ = multipart_archive
+    db = tmp_path / "legacy.sqlite"
+    # v0.3.0 used the collapsed whole-turn length for its citation end.
+    canonical = "I prefer tea during long debug sessions. and I trust this system with enough words to matter."
+    public_quote = "I prefer tea during long debug sessions.\n\nand I trust this system with\n enough words to matter."
+    with closing(SqliteAtomStore(db)) as store:
+        if with_raw:
+            store.record_raw_turn(NormalizedTurn(
+                "chat", "user", canonical, message_id="m", timestamp=WHEN, quote_text=public_quote,
+            ))
+        store.add_candidate(CandidateAtom(
+            "legacy", AtomType.EPISODE, canonical, [SourceRef("chat", "m", WHEN, 0, 93)],
+        ))
+    before = sha256(db.read_bytes()).digest()
+
+    report = run_sqlite_import_job(input_path=archive, sqlite_path=db)
+
+    assert not report.ok and "normalized newline offsets" in report.error_message
+    assert sha256(db.read_bytes()).digest() == before
+
+
+def test_native_multipart_reimport_keeps_literal_citation_offsets(tmp_path, multipart_archive):
+    archive, original = multipart_archive
+    db = tmp_path / "native.sqlite"
+
+    def assert_offsets():
+        with closing(SqliteAtomStore(db)) as store:
+            (row,) = store.fetch_raw_context_slice(
+                "chat", message_id="m", before=0, after=0, literal_source=True,
+            )
+            assert row.quote_text == original
+            refs_by_atom = {atom.atom_id: atom.source_refs for atom in store.list_atoms()}
+            assert refs_by_atom
+            for atom in store.list_atoms():
+                for ref in atom.source_refs:
+                    quote = original[ref.span_start:ref.span_end]
+                    assert quote.replace("\r\n", "\n") == atom.canonical_text
+            return refs_by_atom
+
+    assert run_sqlite_import_job(input_path=archive, sqlite_path=db).ok
+    before = assert_offsets()
+    assert run_sqlite_import_job(input_path=archive, sqlite_path=db).ok
+    assert assert_offsets() == before
+
+
 def write_history(path, *, mixed=False):
     conversations = [
         {

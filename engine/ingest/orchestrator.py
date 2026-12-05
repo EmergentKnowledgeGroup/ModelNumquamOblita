@@ -25,7 +25,7 @@ from ..write_gate import (
     source_ref_signature,
 )
 from ..contracts import CandidateAtom, NormalizedTurn, WriteAction
-from .extractor import DeterministicCandidateExtractor
+from .extractor import DeterministicCandidateExtractor, _normalize_text
 from .parser import ConversationIngestor
 
 
@@ -237,23 +237,28 @@ class ImportOrchestrator:
         if not spans:
             return
         original = turn.source_text
-        normalized = original.replace("\r\n", "\n").replace("\r", "\n")
+        normalized = turn.quote_text if turn.quote_text is not None else turn.text
         previous = store.fetch_raw_context_slice(
             turn.source_id, message_id=turn.message_id, sequence_index=turn.sequence_index,
             before=0, after=0, max_turns=1, max_chars=maxsize, literal_source=True,
         )
         if previous and previous[0].quote_text != normalized:
             return
+        legacy_full_turn = _normalize_text(turn.text) if not previous else None
         for start, end, canonical in spans:
             old = normalized[start:end]
             new = original[start:end]
             if old == new:
                 continue
-            # Without a sidecar, the old atom itself can confirm the legacy
-            # coordinates. Public v0.3.0 collapsed whitespace in its full turns.
+            # Without raw context, v0.3.0's collapsed full-turn atom and its
+            # canonical-length offset identify the old coordinates.
             if not previous:
-                words = canonical.split()
-                if old.split() != words or new.replace("\r\n", "\n").replace("\r", "\n") == canonical:
+                matches_legacy_full_turn = (
+                    start == 0 and end == len(canonical) and canonical == legacy_full_turn
+                )
+                if not matches_legacy_full_turn and old.split() != canonical.split():
+                    continue
+                if new.replace("\r\n", "\n").replace("\r", "\n") == canonical:
                     continue
             raise ValueError(
                 "Existing citations use normalized newline offsets. "

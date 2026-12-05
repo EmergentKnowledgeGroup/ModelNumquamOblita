@@ -76,6 +76,26 @@ def test_anonymous_missing_raw_citation_rejects_unrelated_backfill(tmp_path):
     assert db.read_bytes() == before
 
 
+def test_timestamp_replay_keeps_each_possible_anonymous_passage_protected(tmp_path):
+    archive, db = tmp_path / "archive.json", tmp_path / "store.sqlite"
+    assert import_records(archive, db, [anonymous_mapping(EVIDENCE)]).ok
+    replay = anonymous_mapping(EVIDENCE, EVIDENCE)
+    first = replay["mapping"]["0"]["message"]
+    first["time"] = "2026-04-09T00:00:00Z"
+    assert import_records(archive, db, [replay]).ok
+    with closing(SqliteAtomStore(db)) as store:
+        old = store.fetch_literal_turn("chat", None, sequence_index=0)
+        duplicate = store.fetch_literal_turn("chat", None, sequence_index=1)
+        assert old.quote_text == duplicate.quote_text == EVIDENCE
+        assert old.timestamp < duplicate.timestamp
+
+    before = db.read_bytes()
+    first["text"] = EDITED
+    report = import_records(archive, db, [replay])
+    assert report.error_code == "INGEST_FAILURE"
+    assert db.read_bytes() == before
+
+
 @pytest.mark.parametrize("incoming", [EDITED, EVIDENCE])
 def test_citation_without_raw_turn_is_checked_before_backfill(tmp_path, incoming):
     archive, db = tmp_path / "archive.json", tmp_path / "store.sqlite"

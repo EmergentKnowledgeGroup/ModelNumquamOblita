@@ -261,22 +261,20 @@ class ImportOrchestrator:
     def _anonymous_spans_by_sequence(
         store: SqliteAtomStore, source_id: str, spans: list[_CitedSpan],
     ) -> dict[int | None, list[_CitedSpan]]:
-        # Historical anonymous refs omit the sequence. Protect every position
-        # supported by the stored timestamp and passage. Unmatched refs still
-        # need the conservative check on a raw write or backfill.
-        by_time = defaultdict(list)
-        for row in store.list_anonymous_literal_turns(source_id):
-            by_time[row.timestamp].append(row)
+        # A replay can change a raw timestamp. Historical anonymous refs omit
+        # the sequence, so every position matching the citation remains possible.
+        turns = [(row, _normalize_text(row.quote_text))
+                 for row in store.list_anonymous_literal_turns(source_id)]
         positions = defaultdict(list)
         for ref, canonical in spans:
             matches = []
-            for row in by_time.get(ref.timestamp, ()):
+            for row, legacy_text in turns:
                 if ref.span_end > len(row.quote_text):
                     continue
                 passage = row.quote_text[ref.span_start:ref.span_end]
                 if _canonicalize_quote_text(passage) == canonical or (
                     ref.span_start == 0 and ref.span_end == len(canonical)
-                    and _normalize_text(row.quote_text) == canonical
+                    and legacy_text == canonical
                 ):
                     matches.append(row.sequence_index)
             for sequence in matches or [None]:

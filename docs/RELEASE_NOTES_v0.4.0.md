@@ -22,7 +22,7 @@ MNO checks that a repeated source record preserves the passage at each existing 
 
 An older store may retain a citation and its normalized wording without the original message. During reimport MNO can check that wording at the stored coordinates. The original whitespace spelling is recoverable only from a retained original or the source archive.
 
-Older mapping exports sometimes lack message IDs. On reimport, MNO uses the stored message positions, times and cited text to protect the original passages while accepting appended messages. If the store cannot establish which position a citation belongs to, the importer keeps the conservative citation check.
+Older mapping exports sometimes lack message IDs. On reimport, MNO checks the cited text against the stored message positions. If the same passage appears in several places, it protects each possible original position, including after a timestamp correction. Distinct new messages can still be appended. If the store cannot locate the original passage, the importer keeps the conservative citation check.
 
 ## Benchmark and distribution
 

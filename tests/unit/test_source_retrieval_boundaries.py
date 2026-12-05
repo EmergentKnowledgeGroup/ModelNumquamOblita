@@ -1,0 +1,162 @@
+import json
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from engine.contracts import AtomType, CandidateAtom, NormalizedTurn, SourceRef
+from engine.memory import AtomStore, SqliteAtomStore
+from engine.retrieval import MemoryRetriever, dense_channel, source_reference_selector
+
+
+CLOCK = datetime(2026, 3, 20, tzinfo=timezone.utc)
+QUESTION = "Where did I leave the music stand?"
+
+
+def add_passage(store, source, message, text, *, date=CLOCK, sequence=0):
+    turn = NormalizedTurn(source, "user", text, message_id=message, timestamp=date, sequence_index=sequence)
+    store.record_raw_turn(turn)
+    return store.add_candidate(CandidateAtom(
+        message, AtomType.EPISODE, text, [SourceRef(source, message, date, 0, len(text))],
+    ))
+
+
+def passages(envelope):
+    payload = json.loads(envelope["request"]["messages"][0]["content"])
+    return [row for group in payload["conversations"] for row in group]
+
+
+def test_selected_reinforcement_anchors_result_and_keeps_original_store_order():
+    store = AtomStore()
+    words = "I left my music stand by the door."
+    atom = add_passage(store, "a", "first", words, date=CLOCK - timedelta(days=1))
+    add_passage(store, "b", "second", words)
+    def select(envelope):
+        chosen = next(p for p in passages(envelope) if p["date"] == CLOCK.isoformat())
+        return {"picks": [chosen["h"]]}
+
+    result = MemoryRetriever(store, source_reference_companion=select).retrieve(QUESTION, now=CLOCK)
+    for item in (result.scored_atoms[0].atom, result.memory_pack.core[0]):
+        assert [(r.source_id, r.message_id) for r in item.source_refs] == [("b", "second"), ("a", "first")]
+        assert item.source_refs[0].timestamp == CLOCK
+    assert [r.message_id for r in store.get_atom(atom.atom_id).source_refs] == ["first", "second"]
+
+
+def test_incomparable_date_skips_only_its_passage():
+    store = AtomStore()
+    add_passage(store, "a", "bad-clock", "A recital without a time zone.", date=CLOCK.replace(tzinfo=None))
+    add_passage(store, "b", "valid", "I left my music stand by the door.")
+    seen = []
+    def select(envelope):
+        seen.extend(passages(envelope))
+        return {"picks": [seen[0]["h"]]}
+
+    retriever = MemoryRetriever(store, source_reference_companion=select)
+    retriever.retrieve(QUESTION, now=CLOCK)
+    assert retriever.precap.trace["status"] == "applied"
+    assert retriever.precap.trace["unavailable_at_clock"] == 1
+    assert [row["text"] for row in seen] == ["I left my music stand by the door."]
+
+
+@pytest.mark.parametrize("failure", ["load", "inference"])
+def test_optional_encoder_failure_preserves_native_results(monkeypatch, caplog, failure):
+    store = AtomStore()
+    add_passage(store, "a", "m", "I left my music stand by the door.")
+    monkeypatch.delenv("MNO_DENSE_MODEL", raising=False)
+    native = MemoryRetriever(store).retrieve(QUESTION, now=CLOCK)
+    monkeypatch.setenv("MNO_DENSE_MODEL", "local-encoder")
+    class BrokenEncoder:
+        def encode(self, text):
+            raise RuntimeError("inference unavailable")
+
+    def load(root):
+        if failure == "load":
+            raise ImportError("encoder unavailable")
+        return BrokenEncoder()
+
+    monkeypatch.setattr(dense_channel, "_encoder", load)
+    result = MemoryRetriever(store).retrieve(QUESTION, now=CLOCK)
+    assert result.ranked_atom_ids == native.ranked_atom_ids
+    assert result.memory_pack == native.memory_pack
+    assert "dense" in caplog.text.lower()
+
+
+def test_exact_sqlite_message_read_uses_existing_index_and_sequence(tmp_path):
+    with closing(SqliteAtomStore(tmp_path / "history.sqlite")) as store:
+        for n, text in [(0, "First\r\nline"), (2, "Later\r\nline")]:
+            store.record_raw_turn(NormalizedTurn("chat", "user", text, message_id="m", sequence_index=n))
+        queries = []
+        store._conn.set_trace_callback(queries.append)
+        assert store.fetch_literal_turn("chat", "m").quote_text == "First\r\nline"
+        assert store.fetch_literal_turn("chat", "m", sequence_index=2).quote_text == "Later\r\nline"
+        assert store.fetch_literal_turn("chat", "m", sequence_index=1) is None
+        plan = store._conn.execute("EXPLAIN QUERY PLAN " + queries[0]).fetchall()
+        assert any("idx_raw_context_source_msg" in row["detail"] for row in plan)
+
+
+def test_dense_prewarm_preserves_cold_ranking_and_reuses_unchanged_vectors(monkeypatch):
+    store = AtomStore()
+    first = "The music stand stayed near the door."
+    second = "My rehearsal score is in the case."
+    add_passage(store, "chat", "one", first)
+    add_passage(store, "chat", "two", second)
+    calls = []
+
+    class UnitVector:
+        def __matmul__(self, other):
+            return 1.0
+
+    class Encoder:
+        def encode(self, text):
+            calls.append(text)
+            return UnitVector()
+
+    monkeypatch.setenv("MNO_DENSE_MODEL", "local-encoder")
+    monkeypatch.setattr(dense_channel, "_encoder", lambda root: Encoder())
+    cold = MemoryRetriever(store).retrieve(QUESTION, now=CLOCK)
+    calls.clear()
+    warm = MemoryRetriever(store)
+    warm.prewarm()
+    assert sorted(calls) == sorted([first, second])
+    assert warm.retrieve(QUESTION, now=CLOCK).ranked_atom_ids == cold.ranked_atom_ids
+    third = "I have a third note about practice."
+    add_passage(store, "chat", "three", third)
+    warm.retrieve(QUESTION, now=CLOCK)
+    assert [calls.count(word) for word in (first, second, third)] == [1, 1, 1]
+
+
+def test_multiple_packets_validate_archive_once_and_recheck_raw_replacement(monkeypatch):
+    store = AtomStore()
+    words = [f"Rehearsal passage {i} " + "X" * 1500 for i in range(4)]
+    for i, word in enumerate(words):
+        add_passage(store, str(i), "m", word)
+    # Put each passage in its own valid packet without creating a large test archive.
+    monkeypatch.setattr(source_reference_selector, "LIMIT_BYTES", 4500)
+    original = source_reference_selector.records
+    reads = []
+    def count_records(*args):
+        reads.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(source_reference_selector, "records", count_records)
+    calls = []
+    def select(envelope):
+        calls.append(envelope)
+        return {"picks": [passages(envelope)[0]["h"]]}
+
+    retriever = MemoryRetriever(store, source_reference_companion=select)
+    retriever.retrieve(QUESTION, now=CLOCK)
+    assert retriever.precap.trace["status"] == "applied"
+    assert len(calls) > 2
+    assert len(reads) == 2
+
+    def replace_raw(envelope):
+        if envelope["part"] == len(calls) - 1:
+            store.record_raw_turn(NormalizedTurn(
+                "0", "user", "The earlier note was replaced.", message_id="m", timestamp=CLOCK, sequence_index=0,
+            ))
+        return {"picks": [passages(envelope)[0]["h"]]}
+
+    retriever = MemoryRetriever(store, source_reference_companion=replace_raw)
+    retriever.retrieve(QUESTION, now=CLOCK)
+    assert retriever.precap.trace["selected"] == []

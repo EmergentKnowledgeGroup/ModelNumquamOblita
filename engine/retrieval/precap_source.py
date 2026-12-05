@@ -21,8 +21,9 @@ def digest(raw):
 
 
 def records(cache, store):
+    exact = getattr(store, "fetch_literal_turn", None)
     fetch = getattr(store, "fetch_raw_context_slice", None)
-    if not callable(fetch):
+    if not callable(exact) and not callable(fetch):
         return []
     result = []
     turns = {}
@@ -41,19 +42,15 @@ def records(cache, store):
                 continue
             key = (ref.source_id, ref.message_id)
             if key not in turns:
-                turns[key] = fetch(
-                    ref.source_id,
-                    message_id=ref.message_id,
-                    before=0,
-                    after=0,
-                    max_turns=1,
-                    max_chars=maxsize,
-                    literal_source=True,
-                )
-            rows = turns[key]
-            if len(rows) != 1:
+                if callable(exact):
+                    turns[key] = exact(*key)
+                else:
+                    rows = fetch(ref.source_id, message_id=ref.message_id, before=0, after=0,
+                                 max_turns=1, max_chars=maxsize, literal_source=True)
+                    turns[key] = rows[0] if len(rows) == 1 else None
+            turn = turns[key]
+            if turn is None:
                 continue
-            turn = rows[0]
             if (
                 (turn.source_id, turn.message_id) != key
                 or end > len(turn.quote_text)

@@ -331,6 +331,15 @@ class AtomStore:
         rows.sort(key=lambda item: item.sequence_index)
         return record
 
+    def fetch_literal_turn(
+        self, source_id: str, message_id: str | None, *, sequence_index: int | None = None,
+    ) -> RawContextTurn | None:
+        """Read one literal turn matching every supplied identity field."""
+        return next((
+            turn for turn in self._raw_turns_by_source.get(source_id, ())
+            if turn.message_id == message_id and (sequence_index is None or turn.sequence_index == sequence_index)
+        ), None)
+
     def fetch_raw_context_slice(
         self,
         source_id: str,

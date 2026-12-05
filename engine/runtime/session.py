@@ -4083,8 +4083,10 @@ class RuntimeSession:
         if len(summary) > summary_max_chars:
             clause = self._evidence_best_clause(text)
             summary = self._compact_text(clause, max_chars=summary_max_chars)
-        verbatim_source = str(raw_context or text or "")
-        verbatim = self._compact_text(verbatim_source, max_chars=320)
+        verbatim = (
+            self._truncate_text_preserving_spacing(raw_context, max_chars=320)
+            if raw_context else self._compact_text(text, max_chars=320)
+        )
         if role_hint == "user":
             return f"User: {summary}", verbatim
         if role_hint == "assistant":

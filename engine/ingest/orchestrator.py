@@ -7,7 +7,6 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from sys import maxsize
 from typing import Any
 from uuid import uuid4
 
@@ -26,15 +25,12 @@ from ..write_gate import (
 )
 from ..contracts import CandidateAtom, NormalizedTurn, WriteAction
 from .extractor import DeterministicCandidateExtractor, _normalize_text
-from .parser import ConversationIngestor
+from .parser import ConversationIngestor, _canonicalize_quote_text
 
 
 @dataclass(slots=True)
 class ImportCounters:
     conversations_seen: int = 0
-    conversations_imported: int = 0
-    conversations_rejected_content_safety: int = 0
-    rejected_conversation_ordinals: list[int] = field(default_factory=list)
     messages_seen: int = 0
     turns_emitted: int = 0
     candidates_extracted: int = 0
@@ -44,6 +40,9 @@ class ImportCounters:
     stage_a_reasons: dict[str, int] = field(default_factory=dict)
     stage_b_reasons: dict[str, int] = field(default_factory=dict)
     rejected_reasons: dict[str, int] = field(default_factory=dict)
+    conversations_imported: int = 0
+    conversations_rejected_content_safety: int = 0
+    rejected_conversation_ordinals: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -119,6 +118,7 @@ class ImportOrchestrator:
         started = datetime.now(timezone.utc)
         counters = ImportCounters()
         refs_index, atom_index, existing_spans = self._seed_indexes(store)
+        write_raw_context = self.config.retrieval.raw_context_sidecar.write_enabled
 
         try:
             with store.write_batch():
@@ -145,10 +145,10 @@ class ImportOrchestrator:
                             continue
                         counters.turns_emitted += 1
 
-                        if existing_spans and "\r" in maybe_turn.source_text:
-                            key = (maybe_turn.source_id, maybe_turn.message_id)
-                            self._check_source_offsets(store, maybe_turn, existing_spans.get(key, []))
-                        if bool(self.config.retrieval.raw_context_sidecar.write_enabled):
+                        if write_raw_context:
+                            spans = existing_spans.get((maybe_turn.source_id, maybe_turn.message_id))
+                            if spans:
+                                self._check_source_offsets(store, maybe_turn, spans)
                             store.record_raw_turn(maybe_turn)
 
                         candidates = self.extractor.extract_turn(maybe_turn)
@@ -200,13 +200,12 @@ class ImportOrchestrator:
 
                             self._inc(counters.rejected_reasons, decision_b.reason_code)
 
-                    counters.conversations_imported += 1
-
                 # An all-rejected archive is a failed import, so an existing
                 # target is never replaced by a successful-looking empty run.
-                if counters.conversations_rejected_content_safety and not counters.conversations_imported:
+                if counters.conversations_rejected_content_safety and not counters.conversations_seen:
                     raise SecretDetectedError()
 
+            counters.conversations_imported = counters.conversations_seen
             return ImportReport(
                 input_path=str(input_path),
                 run_id=f"import_{uuid4().hex[:10]}",
@@ -233,22 +232,28 @@ class ImportOrchestrator:
     def _check_source_offsets(
         store: SqliteAtomStore, turn: NormalizedTurn, spans: list[tuple[int, int, str]]
     ) -> None:
-        """Reject replays that would move citations written against normalized newlines."""
-        if not spans:
-            return
+        """Reject newline changes that would move an existing citation."""
         original = turn.source_text
         normalized = turn.quote_text if turn.quote_text is not None else turn.text
-        previous = store.fetch_raw_context_slice(
-            turn.source_id, message_id=turn.message_id, sequence_index=turn.sequence_index,
-            before=0, after=0, max_turns=1, max_chars=maxsize, literal_source=True,
+        previous = store.fetch_literal_turn(
+            turn.source_id.strip(), (turn.message_id or "").strip() or None,
+            sequence_index=turn.sequence_index or 0,
         )
-        if previous and previous[0].quote_text != normalized:
+        stored_text = previous.quote_text if previous is not None else normalized
+        if stored_text == original:
+            return
+        # The historical multipart quote normalized each part before joining
+        # them, so it can differ from folding newlines in the whole source.
+        if (
+            stored_text != normalized
+            and _canonicalize_quote_text(stored_text) != _canonicalize_quote_text(original)
+        ):
             return
         legacy_full_turn = _normalize_text(turn.text) if not previous else None
         for start, end, canonical in spans:
-            old = normalized[start:end]
+            old = stored_text[start:end]
             new = original[start:end]
-            if old == new:
+            if len(old) == len(new) and _canonicalize_quote_text(old) == _canonicalize_quote_text(new):
                 continue
             # Without raw context, v0.3.0's collapsed full-turn atom and its
             # canonical-length offset identify the old coordinates.
@@ -258,10 +263,10 @@ class ImportOrchestrator:
                 )
                 if not matches_legacy_full_turn and old.split() != canonical.split():
                     continue
-                if new.replace("\r\n", "\n").replace("\r", "\n") == canonical:
+                if _canonicalize_quote_text(new) == canonical:
                     continue
             raise ValueError(
-                "Existing citations use normalized newline offsets. "
+                "Reimport cannot preserve existing citation spans across literal and normalized newline offsets. "
                 "Import the original archive into a fresh store to preserve exact source offsets."
             )
 

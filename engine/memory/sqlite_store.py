@@ -1000,6 +1000,33 @@ class SqliteAtomStore:
                 self._conn.execute("DELETE FROM raw_context_public_quotes WHERE turn_key = ?", (turn_key,))
         return record
 
+    @staticmethod
+    def _raw_context_turn(row: sqlite3.Row) -> RawContextTurn:
+        return RawContextTurn(
+            source_id=str(row["source_id"]),
+            conversation_id=str(row["conversation_id"] or "").strip() or None,
+            message_id=str(row["message_id"] or "").strip() or None,
+            sequence_index=int(row["sequence_index"]),
+            role=str(row["role"]),
+            quote_text=str(row["quote_text"]),
+            timestamp=datetime.fromisoformat(str(row["timestamp"])) if row["timestamp"] else None,
+        )
+
+    def fetch_literal_turn(
+        self, source_id: str, message_id: str | None, *, sequence_index: int | None = None,
+    ) -> RawContextTurn | None:
+        """Use the source/message index to read the first exact literal match."""
+        # Otherwise ORDER BY/LIMIT can make SQLite scan the source/sequence
+        # index from the beginning of the conversation for every message.
+        sql = "SELECT * FROM raw_context_turns INDEXED BY idx_raw_context_source_msg WHERE source_id = ? AND message_id IS ?"
+        params = (source_id, message_id)
+        if sequence_index is not None:
+            sql += " AND sequence_index = ?"
+            params += (sequence_index,)
+        with self._lock:
+            row = self._conn.execute(sql + " ORDER BY sequence_index LIMIT 1", params).fetchone()
+        return self._raw_context_turn(row) if row is not None else None
+
     def _select_raw_context_rows(self, source_id: str, *, use_public_quotes: bool) -> list[sqlite3.Row]:
         quote = "raw.quote_text"
         public_quotes = ""
@@ -1044,18 +1071,7 @@ class SqliteAtomStore:
                     self._conn.execute("RELEASE read_public_raw_quotes")
         if not rows:
             return []
-        turns = [
-            RawContextTurn(
-                source_id=str(row["source_id"]),
-                conversation_id=str(row["conversation_id"] or "").strip() or None,
-                message_id=str(row["message_id"] or "").strip() or None,
-                sequence_index=int(row["sequence_index"]),
-                role=str(row["role"]),
-                quote_text=str(row["quote_text"]),
-                timestamp=datetime.fromisoformat(str(row["timestamp"])) if row["timestamp"] else None,
-            )
-            for row in rows
-        ]
+        turns = [self._raw_context_turn(row) for row in rows]
         center = None
         target_message_id = str(message_id or "").strip() or None
         if target_message_id is not None:

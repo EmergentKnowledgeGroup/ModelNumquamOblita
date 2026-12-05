@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from collections.abc import Hashable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from math import exp
 from pathlib import Path
@@ -24,7 +24,7 @@ from .ann_sidecar import (
 )
 from .raw_sidecar import format_raw_context_slice, is_raw_context_query
 from .source_reference_selector import Selector
-from .dense_channel import dense_ranks, fuse_ranks
+from .dense_channel import dense_ranks, fuse_ranks, prewarm_dense, retain_dense_vectors
 
 if TYPE_CHECKING:
     from ..continuity import ContinuityStore
@@ -590,6 +590,7 @@ class MemoryRetriever:
     def prewarm(self, *, continuity_store: "ContinuityStore | None" = None) -> None:
         cache = self._get_cache(continuity_store=continuity_store)
         self._prepare_ann_sidecar(cache)
+        prewarm_dense(cache, self._dense_vectors)
 
     def retrieve(
         self,
@@ -720,7 +721,7 @@ class MemoryRetriever:
             dense_ids = dense_ranks(query_text, cache, self._dense_vectors, self._profile_candidate_cap(profile),
                                     self._stable_atom_tiebreak)
             candidate_ids = fuse_ranks(candidate_ids, dense_ids, self.config.retrieval.rrf.rank_constant)
-        nominations = []
+        nominations = {}
         if self.precap:
             protected = (protected_route or report_time or bool(quoted_phrases) or bool(cache.conflict_map)
                          or is_raw_context_query(query_text, profile_used=profile)
@@ -737,7 +738,7 @@ class MemoryRetriever:
                                          now=as_of, protected_route=protected_route)
             if nominations:
                 budget = len(candidate_ids)
-                candidate_ids = list(dict.fromkeys(nominations + candidate_ids))[:budget]
+                candidate_ids = list(dict.fromkeys(list(nominations) + candidate_ids))[:budget]
         candidate_ids = self._guarded_candidate_ids(
             candidate_ids,
             profile=profile,
@@ -874,6 +875,13 @@ class MemoryRetriever:
         if nominations:
             priority = {aid: pos for pos, aid in enumerate(nominations)}
             scored.sort(key=lambda item: priority.get(item.atom.atom_id, len(priority)))
+            for item in scored:
+                chosen = nominations.get(item.atom.atom_id)
+                if chosen:
+                    # Attach nominated occurrences to this result only. Keep original
+                    # store/cache ordering for subsequent native and protected queries.
+                    other_refs = [ref for ref in item.atom.source_refs if ref not in chosen]
+                    item.atom = replace(item.atom, source_refs=[*chosen, *other_refs])
         ranked_atom_ids = [item.atom.atom_id for item in scored]
         build_result = self._build_memory_pack(
             scored,
@@ -1768,8 +1776,8 @@ class MemoryRetriever:
         if cache_token is not None and self._cache is not None and self._cache.token == cache_token:
             return self._cache
 
-        self._dense_vectors.clear()
         atoms = [atom for atom in self.store.list_atoms() if atom.status is not AtomStatus.TOMBSTONED]
+        retain_dense_vectors(self._dense_vectors, atoms)
         prepared: list[_PreparedAtom] = []
         for atom in atoms:
             tokens = _tokenize(atom.canonical_text)

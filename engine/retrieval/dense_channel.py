@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+import logging
 import os
 
 from ..memory import AtomStatus
@@ -44,15 +45,8 @@ def _encoder(root):
     return PassageEncoder(Path(root))
 
 
-def dense_ranks(query, cache, vectors, limit, stable_key):
-    root = os.environ.get("MNO_DENSE_MODEL")
-    if not root:
-        return []
-    encoder = _encoder(root)
-    query_vector = encoder.encode(
-        "Represent this sentence for searching relevant passages: " + query
-    )
-    scores = []
+def _passages(root, encoder, cache, vectors):
+    passages = []
     for item in cache.prepared:
         atom = item.atom
         if atom.status is not AtomStatus.ACTIVE or not atom.source_refs:
@@ -62,9 +56,43 @@ def dense_ranks(query, cache, vectors, limit, stable_key):
         if vector is None:
             vector = encoder.encode(atom.canonical_text)
             vectors[key] = vector
-        scores.append(
+        passages.append((atom, vector))
+    return passages
+
+
+def retain_dense_vectors(vectors, atoms):
+    if vectors:
+        root = os.environ.get("MNO_DENSE_MODEL")
+        active = {(root, atom.canonical_text) for atom in atoms if atom.status is AtomStatus.ACTIVE and atom.source_refs}
+        for stale in vectors.keys() - active:
+            del vectors[stale]
+
+
+def prewarm_dense(cache, vectors):
+    root = os.environ.get("MNO_DENSE_MODEL")
+    if root:
+        try:
+            _passages(root, _encoder(root), cache, vectors)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Dense prewarm unavailable (%s)", type(exc).__name__)
+
+
+def dense_ranks(query, cache, vectors, limit, stable_key):
+    root = os.environ.get("MNO_DENSE_MODEL")
+    if not root:
+        return []
+    try:
+        encoder = _encoder(root)
+        query_vector = encoder.encode("Represent this sentence for searching relevant passages: " + query)
+        scores = [
             (float(query_vector @ vector), stable_key(atom, atom.atom_id), atom.atom_id)
-        )
+            for atom, vector in _passages(root, encoder, cache, vectors)
+        ]
+    except Exception as exc:
+        # Optional runtimes have their own exception types. Report the class
+        # without logging a query, a passage, or a model-specific error payload.
+        logging.getLogger(__name__).warning("Dense retrieval unavailable (%s)", type(exc).__name__)
+        return []
     scores.sort(key=lambda row: (-row[0], row[1]))
     return [row[2] for row in scores[:limit]]
 

@@ -5,7 +5,7 @@ from hashlib import sha256
 
 import pytest
 
-from engine.ingest import run_sqlite_import_job
+from engine.ingest import ImportCounters, run_sqlite_import_job
 from engine.contracts import AtomType, CandidateAtom, NormalizedTurn, SourceRef
 from engine.memory import SqliteAtomStore
 from engine.retrieval import MemoryRetriever
@@ -14,6 +14,24 @@ from engine.retrieval import MemoryRetriever
 WHEN = datetime(2026, 4, 10, tzinfo=timezone.utc)
 QUESTION = "Where do I keep the rehearsal score?"
 EVIDENCE = "I always keep the rehearsal score inside the green violin case."
+REJECTED_EVIDENCE = "I always take my violin to the rehearsal on Thursday."
+
+
+def test_import_counters_preserve_original_positional_arguments():
+    counters = ImportCounters(1, 12, 9)
+
+    assert (counters.conversations_seen, counters.messages_seen, counters.turns_emitted) == (1, 12, 9)
+    assert counters.conversations_imported == 0
+
+
+def write_single_turn_archive(path, text):
+    conversations = [
+        {
+            "id": "chat",
+            "messages": [{"id": "u", "role": "user", "time": WHEN.isoformat(), "text": text}],
+        }
+    ]
+    path.write_text(json.dumps(conversations), encoding="utf-8")
 
 
 @pytest.mark.parametrize("with_raw", [True, False])
@@ -25,24 +43,7 @@ def test_v030_reimport_preserves_old_citation_with_space_normalized_atom(
     original = "I prefer tea during long debug sessions\r\nand I trust this system."
     old_quote = original.replace("\r\n", "\n")
     canonical = " ".join(old_quote.split())
-    history.write_text(
-        json.dumps(
-            [
-                {
-                    "id": "chat",
-                    "messages": [
-                        {
-                            "id": "u",
-                            "role": "user",
-                            "time": WHEN.isoformat(),
-                            "text": original,
-                        }
-                    ],
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    write_single_turn_archive(history, original)
     # Public v0.3.0 stored LF in its sidecar and folded all whitespace in the atom.
     with closing(SqliteAtomStore(db)) as store:
         if with_raw:
@@ -63,6 +64,63 @@ def test_v030_reimport_preserves_old_citation_with_space_normalized_atom(
     report = run_sqlite_import_job(input_path=history, sqlite_path=db)
     assert not report.ok and "normalized newline offsets" in report.error_message
     assert before == sha256(db.read_bytes()).hexdigest()
+
+
+def test_v030_reimport_accepts_bare_cr_with_unchanged_citation_coordinates(tmp_path):
+    archive = tmp_path / "archive.json"
+    db = tmp_path / "legacy.sqlite"
+    original = "I prefer tea during long debug sessions\rand I trust this system."
+    public_quote = original.replace("\r", "\n")
+    write_single_turn_archive(archive, original)
+    ref = SourceRef("chat", "u", WHEN, 0, len(public_quote))
+    with closing(SqliteAtomStore(db)) as store:
+        store.record_raw_turn(NormalizedTurn("chat", "user", public_quote, message_id="u", timestamp=WHEN))
+        previous = store.add_candidate(CandidateAtom("old", AtomType.EPISODE, " ".join(public_quote.split()), [ref]))
+
+    report = run_sqlite_import_job(input_path=archive, sqlite_path=db)
+
+    assert report.ok, report.error_message
+    with closing(SqliteAtomStore(db)) as store:
+        assert store.get_atom(previous.atom_id).source_refs == [ref]
+        (row,) = store.fetch_raw_context_slice("chat", message_id="u", before=0, after=0, literal_source=True)
+        assert row.quote_text == original
+        assert row.quote_text[ref.span_start:ref.span_end].replace("\r", "\n") == public_quote
+
+
+def test_native_reimport_rejects_crlf_removal_that_moves_citation(tmp_path):
+    archive = tmp_path / "archive.json"
+    db = tmp_path / "native.sqlite"
+    original = "I prefer tea during long debug sessions\r\nand I trust this system."
+    write_single_turn_archive(archive, original)
+    assert run_sqlite_import_job(input_path=archive, sqlite_path=db).ok
+    replay = original.replace("\r\n", "\n")
+    with closing(SqliteAtomStore(db)) as store:
+        spans = [(ref.span_start, ref.span_end) for atom in store.list_atoms() for ref in atom.source_refs]
+        assert any(end > len(replay) for _, end in spans)
+    before = sha256(db.read_bytes()).digest()
+    write_single_turn_archive(archive, replay)
+
+    report = run_sqlite_import_job(input_path=archive, sqlite_path=db)
+
+    assert report.error_code == "INGEST_FAILURE"
+    assert "normalized newline offsets" in report.error_message
+    assert report.counters.conversations_imported == 0
+    assert sha256(db.read_bytes()).digest() == before
+
+
+def test_native_reimport_accepts_newline_change_after_cited_passage(tmp_path):
+    archive = tmp_path / "archive.json"
+    db = tmp_path / "native.sqlite"
+    write_single_turn_archive(archive, EVIDENCE + "\r\n")
+    assert run_sqlite_import_job(input_path=archive, sqlite_path=db).ok
+    write_single_turn_archive(archive, EVIDENCE + "\n")
+
+    assert run_sqlite_import_job(input_path=archive, sqlite_path=db).ok
+    with closing(SqliteAtomStore(db)) as store:
+        (row,) = store.fetch_raw_context_slice("chat", message_id="u", before=0, after=0, literal_source=True)
+        assert row.quote_text == EVIDENCE + "\n"
+        refs = [ref for atom in store.list_atoms() for ref in atom.source_refs]
+        assert refs and all(row.quote_text[ref.span_start:ref.span_end] == EVIDENCE for ref in refs)
 
 
 @pytest.fixture
@@ -154,6 +212,10 @@ def write_history(path, *, mixed=False):
             {
                 "id": "rejected-conversation",
                 "messages": [
+                    {
+                        "id": "rejected-safe-message", "role": "user", "text": REJECTED_EVIDENCE,
+                        "time": WHEN.isoformat(),
+                    },
                     {"id": "hidden", "role": "user", "text": "password=example-canary"}
                 ],
             }
@@ -174,7 +236,10 @@ def test_mixed_import_omits_whole_conversation_before_source_selection(
     path = tmp_path / "history.json"
     db = tmp_path / "store.sqlite"
     write_history(path, mixed=True)
-    assert not run_sqlite_import_job(input_path=path, sqlite_path=db).ok
+    failed = run_sqlite_import_job(input_path=path, sqlite_path=db)
+    assert failed.error_code == "CONTENT_SAFETY_REJECTED"
+    assert failed.counters.conversations_seen == 1
+    assert failed.counters.conversations_imported == 0
     assert not db.exists()
     report = run_sqlite_import_job(
         input_path=path, sqlite_path=db, skip_unsafe_conversations=True
@@ -197,8 +262,16 @@ def test_mixed_import_omits_whole_conversation_before_source_selection(
         assert not store.fetch_raw_context_slice(
             "rejected-conversation", message_id="hidden"
         )
+        assert not store.fetch_raw_context_slice(
+            "rejected-conversation", message_id="rejected-safe-message"
+        )
+        assert all(
+            ref.source_id != "rejected-conversation"
+            for atom in store.list_atoms()
+            for ref in atom.source_refs
+        )
     assert len(calls) == 1
-    for marker in ["rejected-conversation", "example-canary"]:
+    for marker in ["rejected-conversation", "example-canary", REJECTED_EVIDENCE]:
         assert marker not in json.dumps(calls) and marker not in json.dumps(
             report.to_dict()
         )

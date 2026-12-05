@@ -146,8 +146,8 @@ def prepare_case(row, workspace, case_cache, companion):
                     raise RuntimeError(f"Unresolved {packet['stage']} source packet {packet['key']} ({packet['status']})")
             if status == "unavailable":
                 raise RuntimeError("Native source selection unavailable")
-            ranks = list(dict.fromkeys(ref.source_id for atom_id in result.ranked_atom_ids
-                                       for ref in store.get_atom(atom_id).source_refs if ref.source_id))
+            ranks = list(dict.fromkeys(ref.source_id for scored in result.scored_atoms
+                                       for ref in scored.atom.source_refs if ref.source_id))
             conversations = {c["id"]: c for c in export["conversations"]}
             blocks = [stored_block(store, conversations[s], i) for i, s in enumerate(ranks[:5], 1)]
     # Join reference annotations only after import, product retrieval and source readback.

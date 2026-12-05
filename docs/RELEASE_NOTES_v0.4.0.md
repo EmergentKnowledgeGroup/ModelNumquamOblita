@@ -18,6 +18,8 @@ An existing v0.3.0 database can be opened by v0.4.0. For JSON conversations, new
 
 MNO checks that a repeated source record preserves the passage at each existing citation. This also covers records repeated within one import. Some v0.3.0 citations used positions measured after Windows line endings had been normalized. If new text would move or replace a cited passage, MNO rolls back the import. The original database remains usable. To read the original archive with fresh offsets, import it into a separate store. Keep an ordinary SQLite backup before updating an installation. To roll back, reinstall the prior wheel and restore the pre-upgrade backup if the newer version wrote new data.
 
+An older store may retain a citation and its normalized wording without the original message. During reimport MNO can check that wording at the stored coordinates. The original whitespace spelling is recoverable only from a retained original or the source archive.
+
 ## Benchmark and distribution
 
 On the 500-question LongMemEval-S comparison, the model-assisted setup answered 449 and 447 correctly. The published HARNESS score was 399. The optional encoder and source model were enabled for this comparison. LoCoMo used the local ANN retrieval path and no model calls. See [benchmark methods, paired results and costs](BENCHMARKS.md).

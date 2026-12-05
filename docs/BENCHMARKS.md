@@ -51,7 +51,7 @@ Ten histories supplied 1,986 questions. Four had no labeled source. Both version
 
 Against the matched v0.3.0 baseline, top-five recall gained on 760 questions and fell on 76. Top-ten recall gained on 579 and fell on 37. The current release led in each question category on aggregate top-five recall. April retained a 1.06-point advantage in top-one recall and a 0.0038 advantage in mean reciprocal rank. April's historical harness revision was not recorded. Question identities, eligibility and documented options match, but an exact reconstruction of that code is unavailable.
 
-Compared with the earlier qualification run, the final build returned a different top-ten source list for five of 1,986 questions. Every question retained the same measured source hits and reciprocal rank. The paired audit digest in the release aggregate identifies the final run.
+Compared with the earlier qualification run, the final build returned a different top-ten source list for 14 of 1,986 questions. Every question retained the same measured source hits and reciprocal rank. The paired audit digest in the release aggregate identifies the final run.
 
 [LongMemEval reproduction guide](benchmarks/REPRODUCE_SOURCE_RECALL.md) · [Release qualification aggregate](benchmarks/results/source-recall-qualification-20261205.json)
 

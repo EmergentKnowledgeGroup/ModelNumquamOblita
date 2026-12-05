@@ -96,6 +96,31 @@ def test_timestamp_replay_keeps_each_possible_anonymous_passage_protected(tmp_pa
     assert db.read_bytes() == before
 
 
+@pytest.mark.parametrize("replacement", ["ale", "tea"])
+def test_anonymous_case_variant_citation_remains_protected_after_reinforcement(tmp_path, replacement):
+    archive, db = tmp_path / "archive.json", tmp_path / "store.sqlite"
+    variant = EVIDENCE.replace("tea", "Tea")
+    first = anonymous_mapping(EVIDENCE)
+    first["id"] = "other"
+    assert import_records(archive, db, [first]).ok
+    records = anonymous_mapping("OK", variant)
+    records["mapping"]["1"]["message"]["time"] = "2026-04-11T00:00:00Z"
+    replay = anonymous_mapping(EVIDENCE, variant)
+    replay["mapping"]["1"]["message"]["time"] = "2026-04-11T00:00:00Z"
+    assert import_records(archive, db, [records, replay]).ok
+    with closing(SqliteAtomStore(db)) as store:
+        atom, = store.list_atoms()
+        assert atom.canonical_text == EVIDENCE
+        assert len(atom.source_refs) == 2
+        assert store.fetch_literal_turn("chat", None, sequence_index=1).quote_text == variant
+
+    before = db.read_bytes()
+    replay["mapping"]["1"]["message"]["text"] = variant.replace("Tea", replacement)
+    report = import_records(archive, db, [replay])
+    assert report.error_code == "INGEST_FAILURE"
+    assert db.read_bytes() == before
+
+
 @pytest.mark.parametrize("incoming", [EDITED, EVIDENCE])
 def test_citation_without_raw_turn_is_checked_before_backfill(tmp_path, incoming):
     archive, db = tmp_path / "archive.json", tmp_path / "store.sqlite"

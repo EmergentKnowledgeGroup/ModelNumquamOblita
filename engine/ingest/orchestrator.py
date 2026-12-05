@@ -267,14 +267,16 @@ class ImportOrchestrator:
                  for row in store.list_anonymous_literal_turns(source_id)]
         positions = defaultdict(list)
         for ref, canonical in spans:
+            # Reinforcement retains the first spelling of a case-insensitive atom.
+            identity_text = canonical.lower()
             matches = []
             for row, legacy_text in turns:
                 if ref.span_end > len(row.quote_text):
                     continue
                 passage = row.quote_text[ref.span_start:ref.span_end]
-                if _canonicalize_quote_text(passage) == canonical or (
+                if _canonicalize_quote_text(passage).lower() == identity_text or (
                     ref.span_start == 0 and ref.span_end == len(canonical)
-                    and legacy_text == canonical
+                    and legacy_text.lower() == identity_text
                 ):
                     matches.append(row.sequence_index)
             for sequence in matches or [None]:

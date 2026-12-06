@@ -8,63 +8,46 @@
     "evaluator_sha256": "ecce9c4c79dc89d99534ac17b383a5cbb5b9f0c69ee98adaf0684742e3d95251",
     "judge": "gpt-4o-2024-08-06",
     "source_selector_and_reader": "claude-haiku-5-5, high",
-    "published_comparator_git_commit": "4d8d35c0c22306a8b73b0300529599bf1416ebdf",
     "correct_by_group": {
       "overall": {
         "n": 500,
         "mno_first": 449,
-        "mno_repeat": 447,
-        "published_harness": 399,
-        "published_raw": 355
+        "mno_repeat": 447
       },
       "knowledge-update": {
         "n": 78,
         "mno_first": 77,
-        "mno_repeat": 77,
-        "published_harness": 74,
-        "published_raw": 69
+        "mno_repeat": 77
       },
       "multi-session": {
         "n": 133,
         "mno_first": 112,
-        "mno_repeat": 111,
-        "published_harness": 84,
-        "published_raw": 77
+        "mno_repeat": 111
       },
       "single-session-assistant": {
         "n": 56,
         "mno_first": 56,
-        "mno_repeat": 56,
-        "published_harness": 50,
-        "published_raw": 53
+        "mno_repeat": 56
       },
       "single-session-preference": {
         "n": 30,
         "mno_first": 23,
-        "mno_repeat": 23,
-        "published_harness": 12,
-        "published_raw": 15
+        "mno_repeat": 23
       },
       "single-session-user": {
         "n": 70,
         "mno_first": 65,
-        "mno_repeat": 66,
-        "published_harness": 66,
-        "published_raw": 62
+        "mno_repeat": 66
       },
       "temporal-reasoning": {
         "n": 133,
         "mno_first": 116,
-        "mno_repeat": 114,
-        "published_harness": 113,
-        "published_raw": 79
+        "mno_repeat": 114
       },
       "abstention": {
         "n": 30,
         "mno_first": 29,
-        "mno_repeat": 29,
-        "published_harness": 28,
-        "published_raw": 30
+        "mno_repeat": 29
       }
     },
     "source_coverage": {

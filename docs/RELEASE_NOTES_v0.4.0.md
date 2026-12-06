@@ -26,6 +26,6 @@ Older mapping exports sometimes lack message IDs. On reimport, MNO checks the ci
 
 ## Benchmark and distribution
 
-On the 500-question LongMemEval-S comparison, the model-assisted setup answered 449 and 447 correctly. The published HARNESS score was 399. The optional encoder and source model were enabled for this comparison. LoCoMo used the local ANN retrieval path and no model calls. See [benchmark methods, paired results and costs](BENCHMARKS.md).
+On the 500-question LongMemEval-S comparison, the model-assisted setup answered 449 and 447 correctly. The optional encoder and source model were enabled for this comparison. LoCoMo used the local ANN retrieval path and no model calls. See [benchmark methods, paired results and costs](BENCHMARKS.md).
 
 The GitHub release provides the headless Python wheel, source archive and checksum manifest. Python 3.12 or newer is required. Desktop version metadata follows the Python runtime. Desktop binaries are distributed separately when available. [Distribution details](../DISTRIBUTION.md)

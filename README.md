@@ -137,7 +137,7 @@ More diagrams:
 
 ## 📊 Benchmark Snapshot
 
-On all 500 LongMemEval-S questions, Haiku with MNO answered **449 and 447 correctly** on two readings. The published HARNESS result is **399**, and raw Haiku scored **355**. The two MNO readings share one source selection. The measured setup uses an optional local encoder and a Haiku source selector. Source selection stays local unless the application explicitly supplies a callback that sends passages to a provider.
+On all 500 LongMemEval-S questions, Haiku with MNO answered **449 and 447 correctly** on two readings. The two MNO readings share one source selection. The measured setup uses an optional local encoder and a Haiku source selector. Source selection stays local unless the application explicitly supplies a callback that sends passages to a provider.
 
 | Benchmark | Measure | MNO |
 | --- | --- | --- |
@@ -145,7 +145,7 @@ On all 500 LongMemEval-S questions, Haiku with MNO answered **449 and 447 correc
 | LongMemEval-S | Every required conversation in the first 5 / first 10 | 481/500 (96.2%) / 490/500 (98.0%) |
 | LoCoMo, 1,982 eligible questions | Top-1 / top-5 / top-10 source recall | 59.69% / 85.82% / 93.39% |
 
-See [benchmark methods, costs and tradeoffs](docs/BENCHMARKS.md) and [the published HARNESS comparison](https://github.com/kenoodl/harness-benchmark/tree/4d8d35c0c22306a8b73b0300529599bf1416ebdf).
+See [benchmark methods, costs and tradeoffs](docs/BENCHMARKS.md).
 
 ## 🧩 What It Does
 

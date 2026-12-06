@@ -2,22 +2,22 @@
 
 ## LongMemEval-S answer accuracy
 
-All 500 cleaned histories were used. Each history was imported into its own SQLite store. A neutral Haiku reader received the first five original conversations returned by MNO, or fewer if retrieval returned fewer. The official GPT-4o judge graded the answers. HARNESS and raw Haiku are Kenoodl's published grades on those same question IDs. [Published comparison](https://github.com/kenoodl/harness-benchmark/tree/4d8d35c0c22306a8b73b0300529599bf1416ebdf) · [Upstream benchmark](https://github.com/xiaowu0162/LongMemEval)
+All 500 cleaned histories were used. Each history was imported into its own SQLite store. A neutral Haiku reader received the first five original conversations returned by MNO, or fewer if retrieval returned fewer. The official GPT-4o judge graded the answers. [Upstream benchmark](https://github.com/xiaowu0162/LongMemEval)
 
-| Questions | Count | MNO, first reading | MNO, second reading | HARNESS | Raw Haiku |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| All | 500 | 449 (89.8%) | 447 (89.4%) | 399 (79.8%) | 355 (71.0%) |
-| Across several conversations | 133 | 112 | 111 | 84 | 77 |
-| Temporal reasoning | 133 | 116 | 114 | 113 | 79 |
-| Knowledge updates | 78 | 77 | 77 | 74 | 69 |
-| Single conversation, user | 70 | 65 | 66 | 66 | 62 |
-| Single conversation, assistant | 56 | 56 | 56 | 50 | 53 |
-| Single conversation, preference | 30 | 23 | 23 | 12 | 15 |
-| Abstention, overlapping subset | 30 | 29 | 29 | 28 | 30 |
+| Questions | Count | MNO, first reading | MNO, second reading |
+| --- | ---: | ---: | ---: |
+| All | 500 | 449 (89.8%) | 447 (89.4%) |
+| Across several conversations | 133 | 112 | 111 |
+| Temporal reasoning | 133 | 116 | 114 |
+| Knowledge updates | 78 | 77 | 77 |
+| Single conversation, user | 70 | 65 | 66 |
+| Single conversation, assistant | 56 | 56 | 56 |
+| Single conversation, preference | 30 | 23 | 23 |
+| Abstention, overlapping subset | 30 | 29 | 29 |
 
-The overall lead was 9.6–10.0 percentage points. On the first reading, MNO alone answered 69 correctly and HARNESS alone answered 19. On the second reading, those counts were 67 and 19. Both readings used the same source ranking. Their model-response IDs are distinct within each question. Each reused an earlier reading only when the entire model request was identical. The preceding independent source selection yielded 448 and 447 correct. These runs share a benchmark used during development. They measure repeatability on that corpus.
+Both readings used the same source ranking. Their model-response IDs are distinct within each question. Each reused an earlier reading only when the entire model request was identical. The preceding independent source selection yielded 448 and 447 correct. These runs share a benchmark used during development. They measure repeatability on that corpus.
 
-The separate short-answer check looks for the reference words in the answer. MNO matched on 280 and 279 of 337 overall, compared with 252 for HARNESS and 212 for raw Haiku. On the 69 short temporal answers, HARNESS led with 54 matches versus MNO's 51 and 50. HARNESS also tied or led on single-conversation user questions under the official judge.
+The separate short-answer check looks for the reference words in the answer. MNO matched on 280 and 279 of 337 overall. On the 69 short temporal answers, MNO matched on 51 and 50.
 
 ### What reached the reader
 
@@ -27,7 +27,7 @@ The separate short-answer check looks for the reference words in the answer. MNO
 | Same 500 before optional source selection, encoder enabled | 492 | 463 | 497 | 475 |
 | 470 questions in the upstream retrieval population, with selector | 469 | 453 | 469 | 460 |
 
-The optional source selector chose from original passages before the candidate limit. The store checked each nominated passage against its current source and exact quotation. On 64 questions the selector supplied no usable nominations and the native ranking carried through. HARNESS publishes answers and grades. Its retrieval ranks are unavailable for comparison.
+The optional source selector chose from original passages before the candidate limit. The store checked each nominated passage against its current source and exact quotation. On 64 questions the selector supplied no usable nominations and the native ranking carried through.
 
 ### Settings, dates and cost
 
@@ -35,7 +35,7 @@ The measured configuration used the local quantized BGE-small-en-v1.5 encoder, H
 
 The benchmark supplied completed histories to retrieval and the selected full conversations to the reader. The source selector used the question clock to filter eligible passages. In 43 of 133 temporal questions, at least one labeled supporting conversation was dated later than the question. These scores measure performance on the supplied corpus. A live as-of-date evaluation must restrict the reader to material available at the question date.
 
-At measured Anthropic usage, one complete 500-question source selection plus one full reader pass cost approximately **$12.26–$12.27**. The published HARNESS and raw totals were $15.76 and $42.09. These figures exclude GPT-4o judging and local compute. Serving estimates count all reader inputs at their measured rates, including exact reuses across experiments. [HARNESS cost disclosure](https://github.com/kenoodl/harness-benchmark/blob/4d8d35c0c22306a8b73b0300529599bf1416ebdf/README.md#cost-anthropic-api-full-run)
+At measured Anthropic usage, one complete 500-question source selection plus one full reader pass cost approximately **$12.26–$12.27**. These figures exclude GPT-4o judging and local compute. Serving estimates count all reader inputs at their measured rates, including exact reuses across experiments.
 
 ## LoCoMo source retrieval
 

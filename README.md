@@ -137,7 +137,7 @@ More diagrams:
 
 ## 📊 Benchmark Snapshot
 
-On all 500 LongMemEval-S questions, Haiku with MNO answered **449 and 447 correctly** on two readings. The two MNO readings share one source selection. The measured setup uses an optional local encoder and a Haiku source selector. Source selection stays local unless the application explicitly supplies a callback that sends passages to a provider.
+On all 500 LongMemEval-S questions, Haiku with MNO answered **449 (89.8%) and 447 (89.4%) correctly** on two readings. The two MNO readings share one source selection. The measured setup uses an optional local encoder and a Haiku source selector. Source selection stays local unless the application explicitly supplies a callback that sends passages to a provider.
 
 | Benchmark | Measure | MNO |
 | --- | --- | --- |

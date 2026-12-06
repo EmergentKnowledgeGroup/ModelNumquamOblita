@@ -7,33 +7,33 @@ All 500 cleaned histories were used. Each history was imported into its own SQLi
 | Questions | Count | MNO, first reading | MNO, second reading |
 | --- | ---: | ---: | ---: |
 | All | 500 | 449 (89.8%) | 447 (89.4%) |
-| Across several conversations | 133 | 112 | 111 |
-| Temporal reasoning | 133 | 116 | 114 |
-| Knowledge updates | 78 | 77 | 77 |
-| Single conversation, user | 70 | 65 | 66 |
-| Single conversation, assistant | 56 | 56 | 56 |
-| Single conversation, preference | 30 | 23 | 23 |
-| Abstention, overlapping subset | 30 | 29 | 29 |
+| Across several conversations | 133 | 112 (84.2%) | 111 (83.5%) |
+| Temporal reasoning | 133 | 116 (87.2%) | 114 (85.7%) |
+| Knowledge updates | 78 | 77 (98.7%) | 77 (98.7%) |
+| Single conversation, user | 70 | 65 (92.9%) | 66 (94.3%) |
+| Single conversation, assistant | 56 | 56 (100.0%) | 56 (100.0%) |
+| Single conversation, preference | 30 | 23 (76.7%) | 23 (76.7%) |
+| Abstention, overlapping subset | 30 | 29 (96.7%) | 29 (96.7%) |
 
-Both readings used the same source ranking. Their model-response IDs are distinct within each question. Each reused an earlier reading only when the entire model request was identical. The preceding independent source selection yielded 448 and 447 correct. These runs share a benchmark used during development. They measure repeatability on that corpus.
+Both readings used the same source ranking. Their model-response IDs are distinct within each question. Each reused an earlier reading only when the entire model request was identical. The preceding independent source selection yielded 448 of 500 (89.6%) and 447 of 500 (89.4%) correct. These runs share a benchmark used during development. They measure repeatability on that corpus.
 
-The separate short-answer check looks for the reference words in the answer. MNO matched on 280 and 279 of 337 overall. On the 69 short temporal answers, MNO matched on 51 and 50.
+The separate short-answer check looks for the reference words in the answer. MNO matched on 280 of 337 (83.1%) and 279 of 337 (82.8%) overall. On the 69 short temporal answers, MNO matched on 51 (73.9%) and 50 (72.5%).
 
 ### What reached the reader
 
 | Source coverage | At least one required conversation at 5 | All required at 5 | At least one required at 10 | All required at 10 |
 | --- | ---: | ---: | ---: | ---: |
-| All 500, with optional selector and encoder | 499 | 481 | 499 | 490 |
-| Same 500 before optional source selection, encoder enabled | 492 | 463 | 497 | 475 |
-| 470 questions in the upstream retrieval population, with selector | 469 | 453 | 469 | 460 |
+| All 500, with optional selector and encoder | 499 (99.8%) | 481 (96.2%) | 499 (99.8%) | 490 (98.0%) |
+| Same 500 before optional source selection, encoder enabled | 492 (98.4%) | 463 (92.6%) | 497 (99.4%) | 475 (95.0%) |
+| 470 questions in the upstream retrieval population, with selector | 469 (99.8%) | 453 (96.4%) | 469 (99.8%) | 460 (97.9%) |
 
-The optional source selector chose from original passages before the candidate limit. The store checked each nominated passage against its current source and exact quotation. On 64 questions the selector supplied no usable nominations and the native ranking carried through.
+The optional source selector chose from original passages before the candidate limit. The store checked each nominated passage against its current source and exact quotation. On 64 of 500 questions (12.8%) the selector supplied no usable nominations and the native ranking carried through.
 
 ### Settings, dates and cost
 
-The measured configuration used the local quantized BGE-small-en-v1.5 encoder, Haiku 5.5 at high effort for source selection and answers, and `gpt-4o-2024-08-06` for judging. The benchmark opted into skipping only conversations rejected by the existing content check. A flagged conversation was excluded in each of 29 histories. The default import rejects the entire affected file. Ordinary installations load the encoder and model callback only when configured.
+The measured configuration used the local quantized BGE-small-en-v1.5 encoder, Haiku 5.5 at high effort for source selection and answers, and `gpt-4o-2024-08-06` for judging. The benchmark opted into skipping only conversations rejected by the existing content check. A flagged conversation was excluded in each of 29 of 500 histories (5.8%). The default import rejects the entire affected file. Ordinary installations load the encoder and model callback only when configured.
 
-The benchmark supplied completed histories to retrieval and the selected full conversations to the reader. The source selector used the question clock to filter eligible passages. In 43 of 133 temporal questions, at least one labeled supporting conversation was dated later than the question. These scores measure performance on the supplied corpus. A live as-of-date evaluation must restrict the reader to material available at the question date.
+The benchmark supplied completed histories to retrieval and the selected full conversations to the reader. The source selector used the question clock to filter eligible passages. In 43 of 133 temporal questions (32.3%), at least one labeled supporting conversation was dated later than the question. These scores measure performance on the supplied corpus. A live as-of-date evaluation must restrict the reader to material available at the question date.
 
 At measured Anthropic usage, one complete 500-question source selection plus one full reader pass cost approximately **$12.26–$12.27**. These figures exclude GPT-4o judging and local compute. Serving estimates count all reader inputs at their measured rates, including exact reuses across experiments.
 
@@ -49,9 +49,9 @@ Ten histories supplied 1,986 questions. Four had no labeled source. Both version
 | Mean reciprocal rank | 0.3803 | 0.7119 | 0.7157 |
 | Labeled source in store | 0.9894 | 1.0000 | 1.0000 |
 
-Against the matched v0.3.0 baseline, top-five recall gained on 760 questions and fell on 76. Top-ten recall gained on 579 and fell on 37. The current release led in each question category on aggregate top-five recall. April retained a 1.06-point advantage in top-one recall and a 0.0038 advantage in mean reciprocal rank. April's historical harness revision was not recorded. Question identities, eligibility and documented options match, but an exact reconstruction of that code is unavailable.
+Against the matched v0.3.0 baseline, top-five recall gained on 760 of the 1,986 paired questions (38.3%) and fell on 76 (3.8%). Top-ten recall gained on 579 (29.2%) and fell on 37 (1.9%). The current release led in each question category on aggregate top-five recall. April retained a 1.06-point advantage in top-one recall and a 0.0038 advantage in mean reciprocal rank. April's historical harness revision was not recorded. Question identities, eligibility and documented options match, but an exact reconstruction of that code is unavailable.
 
-The release build reproduced all 1,986 top-ten source lists from the first qualification run. An intermediate build varied on 14 lists and retained the same measured source hits and reciprocal rank for every question. The paired audit digest in the release aggregate identifies the final run.
+The release build reproduced all 1,986 top-ten source lists (100%) from the first qualification run. An intermediate build varied on 14 lists (0.7%) and retained the same measured source hits and reciprocal rank for every question. The paired audit digest in the release aggregate identifies the final run.
 
 [LongMemEval reproduction guide](benchmarks/REPRODUCE_SOURCE_RECALL.md) · [Release qualification aggregate](benchmarks/results/source-recall-qualification-20261205.json)
 
@@ -81,8 +81,8 @@ Public aggregate: [longmemeval-retrieval-summary-20260408.json](benchmarks/resul
 | Source nDCG at 10 | `0.9038` |
 | Gold source present in store | `1.0000` |
 | Gold source shortlisted | `0.9800` |
-| Misses at 5 | `17` |
-| Misses with no gold source in store | `0` |
+| Misses at 5 | `17` (3.4% of 500 cases) |
+| Misses with no gold source in store | `0` (0% of 17 misses) |
 
 ### LoCoMo
 
